@@ -169,6 +169,17 @@ in
   networking.hostName = "nixos";
   networking.networkmanager.enable = true;
 
+  # The machine itself on the tailnet, beside the node Rex runs for its own
+  # server. Enrolled by hand with `tailscale up` — an auth key would have
+  # nowhere to live outside this public repo. The operator flag lets the
+  # user run `tailscale` without root.
+  services.tailscale = {
+    enable = true;
+    openFirewall = true;
+    extraSetFlags = [ "--operator=lucsoft" ];
+  };
+  networking.firewall.trustedInterfaces = [ "tailscale0" ];
+
   # Keys only — there is no password worth brute-forcing a public port with.
   services.openssh = {
     enable = true;
