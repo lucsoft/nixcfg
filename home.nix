@@ -39,6 +39,9 @@ let
 
   ardia = pkgs.callPackage ./ardia { };
 
+  # Unstable, because it wants GTK 4.24 and libadwaita 1.10, newer than 26.05.
+  markview = unstable.callPackage ./markview { src = sources.markview; };
+
   the-knife = pkgs.callPackage ./knife { };
 
   # T3 Code calls its window com.t3tools.T3Code, while the package's
@@ -162,6 +165,7 @@ in
     claude-desktop
     the-knife
     t3code
+    markview
     epic-games-launcher
     resources
     lmstudio

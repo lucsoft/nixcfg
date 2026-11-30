@@ -56,6 +56,22 @@
       "url": "https://github.com/nix-community/home-manager/archive/6480d7d8533b88c78cc6dcda395ab89cd546e450.tar.gz",
       "hash": "sha256-XYoMPsqRFZ6jOaYI1KAAu8fzqif4tkCX8mhEKrViDXQ="
     },
+    "markview": {
+      "type": "GitRelease",
+      "repository": {
+        "type": "GitHub",
+        "owner": "V8V88V8V88",
+        "repo": "MarkView"
+      },
+      "pre_releases": true,
+      "version_upper_bound": null,
+      "release_prefix": null,
+      "submodules": false,
+      "version": "v2.1.0-beta.6",
+      "revision": "a1f871b0af3edfb45c3f525d7a73aabf6fef6280",
+      "url": "https://api.github.com/repos/V8V88V8V88/MarkView/tarball/refs/tags/v2.1.0-beta.6",
+      "hash": "sha256-e21n24jjXe2KNI/K8jLCX+aJy4sYGZ8AAucVjUWYOfI="
+    },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.05",
