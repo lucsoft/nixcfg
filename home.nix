@@ -236,6 +236,9 @@ in
       { package = wpebg; }
 
       { package = pkgs.gnomeExtensions.user-stylesheet-font; }
+
+      # Unstable, because 26.05's extension snapshot predates it.
+      { package = unstable.gnomeExtensions.now-playing-card; }
     ];
   };
 
