@@ -1,0 +1,59 @@
+--- a/libs/vkd3d/device.c	2026-11-29 14:01:34.856090231 +0100
++++ b/libs/vkd3d/device.c	2026-11-29 14:01:34.931159393 +0100
+@@ -9217,6 +9217,46 @@
+     return D3D12_SAMPLER_FEEDBACK_TIER_0_9;
+ }
+ 
++/* VKD3D_VIEW_HEAP_SIZE: shader-visible view heaps of up to that many descriptors where
++ * VK_EXT_descriptor_heap is missing (RADV), within the device's update-after-bind limits.
++ * Pipeline layouts take the same count. VIctory keeps a raw twin of every slot past
++ * 2^21 and needs 2^22; with D3D12's minimum of 10^6 it went without them. */
++static uint32_t vkd3d_view_heap_size_override(struct d3d12_device *device)
++{
++    const VkPhysicalDeviceVulkan12Properties *limits = &device->device_info.vulkan_1_2_properties;
++    static uint32_t cached = UINT32_MAX;
++    char env[64];
++    uint32_t count;
++
++    if (cached != UINT32_MAX)
++        return cached;
++
++    count = 0;
++    if (vkd3d_get_env_var("VKD3D_VIEW_HEAP_SIZE", env, sizeof(env)))
++        count = strtoul(env, NULL, 0);
++
++    if (count > VKD3D_MIN_VIEW_DESCRIPTOR_COUNT)
++    {
++        /* Room for descriptor QA's pad descriptor. */
++        uint32_t most = limits->maxPerStageUpdateAfterBindResources - 1;
++        most = min(most, limits->maxPerStageDescriptorUpdateAfterBindSampledImages - 1);
++        most = min(most, limits->maxPerStageDescriptorUpdateAfterBindStorageImages - 1);
++        most = min(most, limits->maxPerStageDescriptorUpdateAfterBindStorageBuffers - 1);
++        most = min(most, limits->maxPerStageDescriptorUpdateAfterBindUniformBuffers - 1);
++        most = min(most, limits->maxDescriptorSetUpdateAfterBindSampledImages - 1);
++        most = min(most, limits->maxDescriptorSetUpdateAfterBindStorageImages - 1);
++        most = min(most, limits->maxDescriptorSetUpdateAfterBindStorageBuffers - 1);
++        most = min(most, limits->maxDescriptorSetUpdateAfterBindUniformBuffers - 1);
++        count = min(count, most);
++        INFO("View descriptor heaps of up to %u descriptors (VKD3D_VIEW_HEAP_SIZE).\n", count);
++    }
++    if (count <= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT)
++        count = 0;
++
++    cached = count;
++    return count;
++}
++
+ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
+ {
+     /* For now, hard-code descriptor counts to the minimum numbers required by D3D12.
+@@ -9248,7 +9288,8 @@
+             }
+             else
+             {
+-                return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
++                uint32_t count = vkd3d_view_heap_size_override(device);
++                return count ? count : VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
+             }
+ 
+         case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:

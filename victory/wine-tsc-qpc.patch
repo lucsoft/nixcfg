@@ -1,0 +1,183 @@
+RtlQueryPerformanceCounter from the invariant TSC instead of a syscall per call:
+calibrated against NtQueryPerformanceCounter, re-anchored every 250 ms, slewed to
+stay continuous; x86_64 with invariant TSC and rdtscp only. Tested natively with
+8 threads, 2e9 calls: no step backwards, within ~25 us of CLOCK_BOOTTIME.
+
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -379,8 +379,175 @@
+ /******************************************************************************
+  *  RtlQueryPerformanceCounter   [NTDLL.@]
+  */
++#ifdef __x86_64__
++
++/* RtlQueryPerformanceCounter from the processor's invariant TSC, in the 100 ns
++ * ticks NtQueryPerformanceCounter counts, instead of a syscall per call.  The
++ * rate is calibrated against NtQueryPerformanceCounter over the time since the
++ * first call; every TSC_QPC_PERIOD the counter is anchored again and the rate
++ * slewed so that it meets NtQueryPerformanceCounter over the next period
++ * without a jump.  A gap of more than TSC_QPC_JUMP (the TSC stands during a
++ * suspend, CLOCK_BOOTTIME does not) is taken at once, forward only. */
++
++#define TSC_QPC_PERIOD (TICKSPERSEC / 4)
++#define TSC_QPC_CALIBRATE (TICKSPERSEC / 20)
++#define TSC_QPC_JUMP (TICKSPERSEC / 100)
++
++static struct
++{
++    LONG volatile seq;    /* odd while an anchor is written */
++    LONG state;           /* 0 untried, 1 calibrating, 2 ready, -1 not used */
++    ULONGLONG first_tsc;
++    LONGLONG first_qpc;
++    ULONGLONG base_tsc;
++    LONGLONG base_qpc;
++    ULONGLONG mul;        /* 100 ns ticks per TSC tick, 32.32 fixed point */
++    ULONGLONG period_tsc; /* TSC ticks between anchors */
++} tsc_qpc;
++
++static inline ULONGLONG tsc_qpc_read(void)
++{
++    unsigned int lo, hi, aux;
++    __asm__ __volatile__( "rdtscp" : "=a" (lo), "=d" (hi), "=c" (aux) );
++    return ((ULONGLONG)hi << 32) | lo;
++}
++
++static BOOL tsc_qpc_invariant(void)
++{
++    unsigned int a, b, c, d;
++    __asm__ __volatile__( "cpuid" : "=a" (a), "=b" (b), "=c" (c), "=d" (d) : "a" (0x80000000) );
++    if (a < 0x80000007) return FALSE;
++    __asm__ __volatile__( "cpuid" : "=a" (a), "=b" (b), "=c" (c), "=d" (d) : "a" (0x80000007) );
++    if (!(d & (1u << 8))) return FALSE;  /* invariant TSC */
++    __asm__ __volatile__( "cpuid" : "=a" (a), "=b" (b), "=c" (c), "=d" (d) : "a" (0x80000001) );
++    return !!(d & (1u << 27));           /* rdtscp */
++}
++
++static inline LONGLONG tsc_qpc_at( ULONGLONG tsc, ULONGLONG base_tsc, LONGLONG base_qpc, ULONGLONG mul )
++{
++    ULONGLONG lo, hi;
++    /* (tsc - base_tsc) * mul >> 32, the product in rdx:rax */
++    __asm__( "mulq %3" : "=a" (lo), "=d" (hi) : "a" (tsc - base_tsc), "rm" (mul) );
++    return base_qpc + (LONGLONG)((hi << 32) | (lo >> 32));
++}
++
++/* With the odd sequence number held: anchor at NtQueryPerformanceCounter's now. */
++static void tsc_qpc_anchor(void)
++{
++    LARGE_INTEGER now;
++    ULONGLONG tsc, rate;
++    LONGLONG at, err;
++
++    tsc = tsc_qpc_read();
++    NtQueryPerformanceCounter( &now, NULL );
++    tsc += (tsc_qpc_read() - tsc) / 2;  /* the moment the syscall read the clock */
++    if (tsc <= tsc_qpc.first_tsc || now.QuadPart <= tsc_qpc.first_qpc) return;
++    if (tsc_qpc.state == 1 && now.QuadPart - tsc_qpc.first_qpc < TSC_QPC_CALIBRATE) return;
++
++    /* Divisions in double: ntdll has no 128-bit division helper. */
++    rate = (ULONGLONG)((double)(now.QuadPart - tsc_qpc.first_qpc) * 4294967296.0 / (double)(tsc - tsc_qpc.first_tsc));
++    if (!rate) return;
++
++    if (tsc_qpc.state == 1)
++    {
++        /* A tick ahead: no earlier syscall answer may lie after the first
++         * extrapolated one. */
++        tsc_qpc.base_tsc = tsc;
++        tsc_qpc.base_qpc = now.QuadPart + 1;
++        tsc_qpc.mul = rate;
++    }
++    else
++    {
++        at = tsc_qpc_at( tsc, tsc_qpc.base_tsc, tsc_qpc.base_qpc, tsc_qpc.mul );
++        err = now.QuadPart - at;
++        tsc_qpc.base_tsc = tsc;
++        if (err > TSC_QPC_JUMP)
++        {
++            tsc_qpc.base_qpc = now.QuadPart;
++            tsc_qpc.mul = rate;
++        }
++        else
++        {
++            /* Continuous: from where the counter is, at the rate that meets
++             * NtQueryPerformanceCounter one period from now. */
++            LONGLONG slew = (LONGLONG)((double)err * (double)rate / (double)TSC_QPC_PERIOD);
++            tsc_qpc.base_qpc = at;
++            tsc_qpc.mul = (LONGLONG)rate + slew > (LONGLONG)(rate / 2) ? rate + slew : rate / 2;
++        }
++    }
++    tsc_qpc.period_tsc = (ULONGLONG)((double)TSC_QPC_PERIOD * 4294967296.0 / (double)tsc_qpc.mul);
++    tsc_qpc.state = 2;
++}
++
++static BOOL tsc_qpc_query( LARGE_INTEGER *counter )
++{
++    ULONGLONG tsc, base_tsc, mul, period;
++    LONGLONG base_qpc;
++    LONG seq, state;
++
++    if (tsc_qpc.state < 0) return FALSE;
++    if (!tsc_qpc.state)
++    {
++        if (InterlockedCompareExchange( &tsc_qpc.seq, 1, 0 )) return FALSE;
++        if (!tsc_qpc_invariant()) tsc_qpc.state = -1;
++        else
++        {
++            LARGE_INTEGER now;
++            ULONGLONG tsc0 = tsc_qpc_read();
++            NtQueryPerformanceCounter( &now, NULL );
++            tsc_qpc.first_tsc = tsc_qpc.base_tsc = tsc0 + (tsc_qpc_read() - tsc0) / 2;
++            tsc_qpc.first_qpc = tsc_qpc.base_qpc = now.QuadPart;
++            tsc_qpc.state = 1;
++        }
++        InterlockedExchange( &tsc_qpc.seq, 2 );
++        return FALSE;
++    }
++
++    /* The TSC is read inside the read section, so that it and the anchor
++     * are of one moment: a later anchor is never extrapolated backwards. An
++     * anchor being written takes a syscall's time, waited for rather than
++     * answered from NtQueryPerformanceCounter, which may lie behind. */
++    for (;;)
++    {
++        seq = tsc_qpc.seq;
++        if (seq & 1)
++        {
++            if (tsc_qpc.state == 1) return FALSE;
++            __asm__ __volatile__( "pause" );
++            continue;
++        }
++        __asm__ __volatile__( "" ::: "memory" );
++        state = tsc_qpc.state;
++        base_tsc = tsc_qpc.base_tsc;
++        base_qpc = tsc_qpc.base_qpc;
++        mul = tsc_qpc.mul;
++        period = tsc_qpc.period_tsc;
++        tsc = tsc_qpc_read();
++        __asm__ __volatile__( "" ::: "memory" );
++        if (tsc_qpc.seq == seq) break;
++    }
++
++    if (tsc < base_tsc) tsc = base_tsc;  /* another core's TSC a few cycles behind */
++    if (state == 1 || tsc - base_tsc > period)
++    {
++        if (InterlockedCompareExchange( &tsc_qpc.seq, seq + 1, seq ) == seq)
++        {
++            tsc_qpc_anchor();
++            InterlockedExchange( &tsc_qpc.seq, seq + 2 );
++        }
++        if (state == 1) return FALSE;
++    }
++    counter->QuadPart = tsc_qpc_at( tsc, base_tsc, base_qpc, mul );
++    return TRUE;
++}
++
++#endif
++
+ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+ {
++#ifdef __x86_64__
++    if (tsc_qpc_query( counter )) return TRUE;
++#endif
+     NtQueryPerformanceCounter( counter, NULL );
+     return TRUE;
+ }

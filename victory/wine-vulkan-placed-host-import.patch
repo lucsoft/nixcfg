@@ -1,0 +1,181 @@
+--- a/dlls/win32u/vulkan.c	2026-11-29 11:02:57.011829467 +0100
++++ b/dlls/win32u/vulkan.c	2026-11-29 11:10:17.470270020 +0100
+@@ -26,6 +26,7 @@
+ 
+ #include <dlfcn.h>
+ #include <pthread.h>
++#include <sys/mman.h>
+ #include <unistd.h>
+ 
+ #include "ntstatus.h"
+@@ -120,6 +121,9 @@
+     struct vulkan_device_memory obj;
+     VkDeviceSize size;
+     void *vm_map;
++    /* vm_map is the client's own pointer, a host pointer import done as a
++     * placed map ([placed_import_wanted]). */
++    BOOL placed_import;
+ 
+     D3DKMT_HANDLE local;
+     D3DKMT_HANDLE global;
+@@ -666,6 +670,45 @@
+     free( instance );
+ }
+ 
++/* A host pointer import (VK_EXT_external_memory_host) done the other way
++ * round: memory of the driver's, the pointer's bytes copied in, mapped
++ * placed over the pointer (VK_EXT_map_memory_placed). The pages at the
++ * pointer are then the driver's own: no userptr, which amdgpu walks page
++ * by page at every submission and which it refuses for memory that is not
++ * anonymous (Wine's sections). Other views of the memory that was there
++ * no longer see the same bytes. WINE_VK_PLACED_HOST_IMPORT=1 turns it on;
++ * not for WoW64, which places maps of its own. */
++static BOOL placed_import_wanted(void)
++{
++    static int wanted = -1;
++    if (wanted < 0)
++    {
++        const char *v = getenv( "WINE_VK_PLACED_HOST_IMPORT" );
++        wanted = v && *v && *v != '0';
++    }
++    return wanted;
++}
++
++static BOOL placed_import_supported( struct vulkan_physical_device *physical_device )
++{
++    struct vulkan_instance *instance = physical_device->instance;
++    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
++    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &placed};
++
++    if (!placed_import_wanted()) return FALSE;
++    if (physical_device->map_placed_align || physical_device->external_memory_align ||
++        !physical_device->extensions.has_VK_EXT_map_memory_placed || !physical_device->extensions.has_VK_KHR_map_memory2)
++    {
++        WARN( "no placed host imports: placed align %u, host memory align %u, map_memory_placed %u, map_memory2 %u\n",
++              physical_device->map_placed_align, physical_device->external_memory_align,
++              physical_device->extensions.has_VK_EXT_map_memory_placed, physical_device->extensions.has_VK_KHR_map_memory2 );
++        return FALSE;
++    }
++    instance->p_vkGetPhysicalDeviceFeatures2KHR( physical_device->host.physical_device, &features );
++    if (!placed.memoryMapPlaced) WARN( "no placed host imports: the device cannot place maps\n" );
++    return placed.memoryMapPlaced;
++}
++
+ static VkResult convert_device_create_info( struct vulkan_physical_device *physical_device, VkDeviceCreateInfo *info,
+                                             struct mempool *pool, struct vulkan_device *device )
+ {
+@@ -713,6 +756,22 @@
+         device->extensions.has_VK_KHR_external_memory = 1;
+         device->extensions.has_VK_EXT_external_memory_host = 1;
+     }
++    else if (placed_import_supported( physical_device ))
++    {
++        VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *map_placed_features;
++
++        if (!(map_placed_features = mem_alloc( pool, sizeof(*map_placed_features) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        map_placed_features->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
++        map_placed_features->pNext = (void *)info->pNext;
++        map_placed_features->memoryMapPlaced = VK_TRUE;
++        map_placed_features->memoryMapRangePlaced = VK_FALSE;
++        map_placed_features->memoryUnmapReserve = VK_FALSE;
++        info->pNext = map_placed_features;
++
++        device->extensions.has_VK_EXT_map_memory_placed = 1;
++        device->extensions.has_VK_KHR_map_memory2 = 1;
++        TRACE( "Host pointer imports become placed maps\n" );
++    }
+ 
+     /* win32u uses VkSwapchainPresentScalingCreateInfoEXT if available. */
+     if (device->extensions.has_VK_KHR_swapchain && instance->extensions.has_VK_EXT_surface_maintenance1 &&
+@@ -877,7 +936,7 @@
+     struct device_memory *memory;
+     BOOL nt_shared = FALSE;
+     uint32_t mem_flags;
+-    void *mapping = NULL;
++    void *mapping = NULL, *placed_pointer = NULL;
+     VkResult res;
+ 
+     for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
+@@ -902,6 +961,13 @@
+             break;
+         case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
+             pointer_info = (VkImportMemoryHostPointerInfoEXT *)*next;
++            if (!physical_device->map_placed_align && !physical_device->external_memory_align &&
++                device->extensions.has_VK_EXT_map_memory_placed)
++            {
++                placed_pointer = pointer_info->pHostPointer;
++                pointer_info = NULL;
++                *next = (*next)->pNext; next = &prev;
++            }
+             break;
+         case VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
+             import_win32 = (VkImportMemoryWin32HandleInfoKHR *)*next;
+@@ -982,6 +1048,39 @@
+ 
+     if ((res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory ))) goto failed;
+ 
++    if (placed_pointer)
++    {
++        VkMemoryMapPlacedInfoEXT placed_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT, .pPlacedAddress = placed_pointer};
++        VkMemoryMapInfoKHR map_info =
++        {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
++            .pNext = &placed_info,
++            .flags = VK_MEMORY_MAP_PLACED_BIT_EXT,
++            .memory = host_device_memory,
++            .offset = 0,
++            .size = VK_WHOLE_SIZE,
++        };
++        SIZE_T size = alloc_info->allocationSize;
++        void *bytes, *data = NULL;
++
++        /* What is there now goes into the new pages. Writes by other threads
++         * between the copy and the map are lost: done where nothing writes. */
++        if (!(bytes = malloc( size ))) { res = VK_ERROR_OUT_OF_HOST_MEMORY; goto failed; }
++        memcpy( bytes, placed_pointer, size );
++        if ((res = device->p_vkMapMemory2KHR( device->host.device, &map_info, &data )) || data != placed_pointer)
++        {
++            ERR( "placed map over %p (%#zx bytes) failed: %d, %p\n", placed_pointer, (size_t)size, res, data );
++            free( bytes );
++            if (!res) res = VK_ERROR_MEMORY_MAP_FAILED;
++            goto failed;
++        }
++        memcpy( placed_pointer, bytes, size );
++        free( bytes );
++        mapping = placed_pointer;
++        memory->placed_import = TRUE;
++        TRACE( "host pointer %p (%#zx bytes) now memory of the driver's\n", placed_pointer, (size_t)size );
++    }
++
+     if (export_info)
+     {
+         if (!memory->local)
+@@ -1037,7 +1136,18 @@
+     if (!client_memory) return;
+     memory = device_memory_from_handle( client_memory );
+ 
+-    if (memory->vm_map && !physical_device->external_memory_align)
++    if (memory->placed_import)
++    {
++        /* The pages at the pointer go with the memory: anonymous ones stand
++         * in, so that the client's view of the address stays mapped (what it
++         * held is lost). */
++        const VkMemoryUnmapInfoKHR info = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .memory = memory->obj.host.device_memory};
++        device->p_vkUnmapMemory2KHR( device->host.device, &info );
++        if (mmap( memory->vm_map, memory->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) == MAP_FAILED)
++            ERR( "nothing mapped at %p any more\n", memory->vm_map );
++        memory->vm_map = NULL;
++    }
++    else if (memory->vm_map && !physical_device->external_memory_align)
+     {
+         const VkMemoryUnmapInfoKHR info =
+         {
+@@ -1210,6 +1320,8 @@
+     VkResult res;
+ 
+     if (memory->vm_map && physical_device->external_memory_align) return VK_SUCCESS;
++    /* Stays mapped at the client's pointer until it is freed. */
++    if (memory->placed_import) return VK_SUCCESS;
+ 
+     if (!device->p_vkUnmapMemory2KHR)
+     {

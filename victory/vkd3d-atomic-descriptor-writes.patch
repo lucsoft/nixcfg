@@ -1,0 +1,182 @@
+diff --git a/include/private/copy_utils.h b/include/private/copy_utils.h
+index e199258..29475a4 100644
+--- a/include/private/copy_utils.h
++++ b/include/private/copy_utils.h
+@@ -22,30 +22,105 @@
+ #ifdef __SSE2__
+ #include <emmintrin.h>
+ #endif
++#include <stdbool.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <memory.h>
+ 
+ #ifdef __SSE2__
+ 
+-#define vkd3d_memcpy_aligned_64_non_temporal(dst, src) do { \
+-    __m128i a, b, c, d; \
+-    a = _mm_load_si128((const __m128i *)(src) + 0); \
+-    b = _mm_load_si128((const __m128i *)(src) + 1); \
+-    c = _mm_load_si128((const __m128i *)(src) + 2); \
+-    d = _mm_load_si128((const __m128i *)(src) + 3); \
+-    _mm_stream_si128((__m128i *)(dst) + 0, a); \
+-    _mm_stream_si128((__m128i *)(dst) + 1, b); \
+-    _mm_stream_si128((__m128i *)(dst) + 2, c); \
+-    _mm_stream_si128((__m128i *)(dst) + 3, d); \
+-} while(0)
++static inline void vkd3d_memcpy_aligned_64_non_temporal_sse(void *dst, const void *src)
++{
++    __m128i a, b, c, d;
++    a = _mm_load_si128((const __m128i *)(src) + 0);
++    b = _mm_load_si128((const __m128i *)(src) + 1);
++    c = _mm_load_si128((const __m128i *)(src) + 2);
++    d = _mm_load_si128((const __m128i *)(src) + 3);
++    _mm_stream_si128((__m128i *)(dst) + 0, a);
++    _mm_stream_si128((__m128i *)(dst) + 1, b);
++    _mm_stream_si128((__m128i *)(dst) + 2, c);
++    _mm_stream_si128((__m128i *)(dst) + 3, d);
++}
+ 
+-#define vkd3d_memcpy_aligned_32_non_temporal(dst, src) do { \
+-    __m128i a, b; \
+-    a = _mm_load_si128((const __m128i *)(src) + 0); \
+-    b = _mm_load_si128((const __m128i *)(src) + 1); \
+-    _mm_stream_si128((__m128i *)(dst) + 0, a); \
+-    _mm_stream_si128((__m128i *)(dst) + 1, b); \
+-} while(0)
++static inline void vkd3d_memcpy_aligned_32_non_temporal_sse(void *dst, const void *src)
++{
++    __m128i a, b;
++    a = _mm_load_si128((const __m128i *)(src) + 0);
++    b = _mm_load_si128((const __m128i *)(src) + 1);
++    _mm_stream_si128((__m128i *)(dst) + 0, a);
++    _mm_stream_si128((__m128i *)(dst) + 1, b);
++}
++
++/* VIctory: a descriptor written in 16-byte stores can be read half old and
++ * half new by the card, when a shader that indexes the heap reads a slot
++ * while it is rewritten (VIctory rewrites slots that flights in the air may
++ * read; ~/victory-nix/model/races.qnt, noTornRead). One store for each
++ * descriptor instead, where the CPU has it and the destination is aligned
++ * for it. Inline assembly rather than -mavx: mingw-w64 GCC misaligns 32-byte
++ * stack spills. VKD3D_DESC_NARROW=1 keeps the 16-byte stores (A/B runs). */
++static inline bool vkd3d_wide_stores(void)
++{
++    static int wide = -1;
++    if (wide < 0)
++    {
++        const char *narrow = getenv("VKD3D_DESC_NARROW");
++        __builtin_cpu_init();
++        wide = (!narrow || narrow[0] != '1') && __builtin_cpu_supports("avx2");
++    }
++    return wide;
++}
++
++static inline bool vkd3d_wide_stores_512(void)
++{
++    static int wide = -1;
++    if (wide < 0)
++        wide = vkd3d_wide_stores() && __builtin_cpu_supports("avx512f");
++    return wide;
++}
++
++static inline void vkd3d_memcpy_32(void *dst, const void *src, bool non_temporal)
++{
++    if (vkd3d_wide_stores() && !((uintptr_t)dst & 31))
++    {
++        if (non_temporal)
++            __asm__ volatile("vmovdqu (%1), %%ymm0\n\tvmovntdq %%ymm0, (%0)\n\tvzeroupper"
++                    : : "r"(dst), "r"(src) : "xmm0", "memory");
++        else
++            __asm__ volatile("vmovdqu (%1), %%ymm0\n\tvmovdqa %%ymm0, (%0)\n\tvzeroupper"
++                    : : "r"(dst), "r"(src) : "xmm0", "memory");
++        return;
++    }
++    if (non_temporal)
++    {
++        vkd3d_memcpy_aligned_32_non_temporal_sse(dst, src);
++    }
++    else
++    {
++        __m128i a = _mm_load_si128((const __m128i *)(src) + 0);
++        __m128i b = _mm_load_si128((const __m128i *)(src) + 1);
++        _mm_store_si128((__m128i *)(dst) + 0, a);
++        _mm_store_si128((__m128i *)(dst) + 1, b);
++    }
++}
++
++static inline void vkd3d_memcpy_64(void *dst, const void *src, bool non_temporal)
++{
++    if (vkd3d_wide_stores_512() && !((uintptr_t)dst & 63))
++    {
++        if (non_temporal)
++            __asm__ volatile("vmovdqu64 (%1), %%zmm0\n\tvmovntdq %%zmm0, (%0)\n\tvzeroupper"
++                    : : "r"(dst), "r"(src) : "xmm0", "memory");
++        else
++            __asm__ volatile("vmovdqu64 (%1), %%zmm0\n\tvmovdqa64 %%zmm0, (%0)\n\tvzeroupper"
++                    : : "r"(dst), "r"(src) : "xmm0", "memory");
++        return;
++    }
++    vkd3d_memcpy_32(dst, src, non_temporal);
++    vkd3d_memcpy_32((uint8_t *)dst + 32, (const uint8_t *)src + 32, non_temporal);
++}
++
++#define vkd3d_memcpy_aligned_64_non_temporal(dst, src) vkd3d_memcpy_64(dst, src, true)
++#define vkd3d_memcpy_aligned_32_non_temporal(dst, src) vkd3d_memcpy_32(dst, src, true)
+ 
+ #define vkd3d_memcpy_aligned_16_non_temporal(dst, src) do { \
+     __m128i a; \
+@@ -53,25 +128,8 @@
+     _mm_stream_si128((__m128i *)(dst), a); \
+ } while(0)
+ 
+-#define vkd3d_memcpy_aligned_64_cached(dst, src) do { \
+-    __m128i a, b, c, d; \
+-    a = _mm_load_si128((const __m128i *)(src) + 0); \
+-    b = _mm_load_si128((const __m128i *)(src) + 1); \
+-    c = _mm_load_si128((const __m128i *)(src) + 2); \
+-    d = _mm_load_si128((const __m128i *)(src) + 3); \
+-    _mm_store_si128((__m128i *)(dst) + 0, a); \
+-    _mm_store_si128((__m128i *)(dst) + 1, b); \
+-    _mm_store_si128((__m128i *)(dst) + 2, c); \
+-    _mm_store_si128((__m128i *)(dst) + 3, d); \
+-} while(0)
+-
+-#define vkd3d_memcpy_aligned_32_cached(dst, src) do { \
+-    __m128i a, b; \
+-    a = _mm_load_si128((const __m128i *)(src) + 0); \
+-    b = _mm_load_si128((const __m128i *)(src) + 1); \
+-    _mm_store_si128((__m128i *)(dst) + 0, a); \
+-    _mm_store_si128((__m128i *)(dst) + 1, b); \
+-} while(0)
++#define vkd3d_memcpy_aligned_64_cached(dst, src) vkd3d_memcpy_64(dst, src, false)
++#define vkd3d_memcpy_aligned_32_cached(dst, src) vkd3d_memcpy_32(dst, src, false)
+ 
+ #define vkd3d_memcpy_aligned_16_cached(dst, src) do { \
+     __m128i a; \
+@@ -85,6 +143,12 @@ static inline void vkd3d_memcpy_aligned_non_temporal(void *dst_, const void *src
+     uint8_t *dst = dst_;
+     size_t i;
+ 
++    if (vkd3d_wide_stores() && !(((uintptr_t)dst | size) & 31))
++    {
++        for (i = 0; i < size; i += 32)
++            vkd3d_memcpy_32(dst + i, src + i, true);
++        return;
++    }
+     for (i = 0; i < size; i += 16)
+         vkd3d_memcpy_aligned_16_non_temporal(dst + i, src + i);
+ }
+@@ -95,6 +159,12 @@ static inline void vkd3d_memcpy_aligned_cached(void *dst_, const void *src_, siz
+     uint8_t *dst = dst_;
+     size_t i;
+ 
++    if (vkd3d_wide_stores() && !(((uintptr_t)dst | size) & 31))
++    {
++        for (i = 0; i < size; i += 32)
++            vkd3d_memcpy_32(dst + i, src + i, false);
++        return;
++    }
+     for (i = 0; i < size; i += 16)
+         vkd3d_memcpy_aligned_16_cached(dst + i, src + i);
+ }
