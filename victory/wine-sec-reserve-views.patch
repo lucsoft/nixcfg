@@ -1,0 +1,93 @@
+A page of a SEC_RESERVE section that is not committed faults again in every
+view of it, as on Windows. virtual_map_section mprotected the whole view as if
+committed ("file mappings must always be accessible"), so a first write to an
+uncommitted page landed in the section with no fault while VirtualQuery still
+said MEM_RESERVE; a program that commits on that fault (XCL_PAGE_ALIAS's lazy
+handler) never saw it. Now only committed pages are accessible. A page
+committed through another view (or another process) is learnt from the
+wineserver's committed ranges: by NtQueryVirtualMemory/NtProtectVirtualMemory
+as before, which now also make it accessible, and by the fault handler, which
+asks before it raises the access violation.
+Upstream Wine (master, 2026-12-01) still has the same line; no bug report.
+Context kept short so it applies with or without wine-virtual-writewatch.patch.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index c8a2f6b..cdf4216 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2052,4 +2052,7 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+     if (view->protect & SEC_RESERVE)
+     {
++        BOOL committed = FALSE;
++        BYTE old;
++
+         size = 0;
+ 
+@@ -2063,13 +2066,20 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+             {
+                 size = min( reply->size, max_size );
+-                if (reply->committed)
+-                {
+-                    *vprot |= VPROT_COMMITTED;
+-                    set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
+-                }
++                committed = reply->committed;
+             }
+         }
+         SERVER_END_REQ;
+ 
++        if (committed && size)
++        {
++            *vprot |= VPROT_COMMITTED;
++            /* committed through another view: accessible in this one from now on */
++            if (get_vprot_range_size( base, size, VPROT_COMMITTED, &old ) < size || !(old & VPROT_COMMITTED))
++            {
++                set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
++                mprotect_range( base, size, 0, 0 );
++            }
++        }
++
+         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
+     }
+@@ -3210,6 +3220,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+         void *view_base = view->base;
+ 
+-        /* file mappings must always be accessible */
+-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
++        /* file mappings must always be accessible, except the uncommitted pages of a
++         * SEC_RESERVE view: they fault until committed, here or through another view
++         * (virtual_handle_fault) */
++        mprotect_range( view->base, view->size, (sec_flags & SEC_RESERVE) ? 0 : VPROT_COMMITTED, 0 );
+ 
+         /* The server round trip runs without virtual_mutex (see unmap_view_of_section): no other
+@@ -4289,9 +4301,30 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+     void *addr = (void *)rec->ExceptionInformation[1];
+     char *page = ROUND_ADDR( addr, host_page_mask );
++    struct file_view *view;
+     BYTE vprot;
++    int prot;
+ 
+     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+     vprot = get_host_page_vprot( page );
+ 
++    /* a page of a SEC_RESERVE view that this view does not know committed: ask the server
++     * whether another view committed it; a page still uncommitted stays an access violation */
++    if (!(vprot & VPROT_COMMITTED) && (view = find_view( page, 0 )) && (view->protect & SEC_RESERVE))
++    {
++        BYTE first;
++
++        get_committed_size( view, page, (char *)view->base + view->size - page, &first, VPROT_COMMITTED );
++        vprot = get_host_page_vprot( page );
++        prot = get_unix_prot( vprot );
++        if ((err == EXCEPTION_WRITE_FAULT && (prot & PROT_WRITE)) ||
++            (err == EXCEPTION_EXECUTE_FAULT && (prot & PROT_EXEC)) ||
++            (err == EXCEPTION_READ_FAULT && (prot & PROT_READ)))
++        {
++            mutex_unlock( &virtual_mutex );
++            rec->ExceptionCode = STATUS_SUCCESS;
++            return STATUS_SUCCESS;
++        }
++    }
++
+ #ifdef __APPLE__
+     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */

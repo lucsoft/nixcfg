@@ -38,6 +38,12 @@
   # syscall per call (1.2 % of the title's samples were in it). Measured
   # together with the one above.
   fastQpc ? true,
+  # ./wine-sec-reserve-views.patch: the pages of a SEC_RESERVE section view stay
+  # inaccessible until committed, as on Windows. Stock Wine maps every page of
+  # a section view readable and writable, so the first touch of an uncommitted
+  # page never faults: XCL_PAGE_ALIAS=1 commits pages lazily on that fault and
+  # never saw them (its pages read zeros; notes in xcl-nix wine-sec-reserve.md).
+  secReserveViews ? true,
   # ./wine-vulkan-placed-host-import.patch in win32u, and
   # WINE_VK_PLACED_HOST_IMPORT=1: a host pointer the program imports into
   # Vulkan becomes memory of the driver's mapped at that pointer, so the card
@@ -54,12 +60,13 @@ let
   wine = wineWow64Packages.staging;
 
   # Only the Wine that runs the program carries these; vkd3d-proton's widl
-  # and the wineserver come from the stock one. Both patches are ntdll's
+  # and the wineserver come from the stock one. These patches are ntdll's
   # alone, so only ntdll is built from the patched source (its 64-bit PE
   # and Unix halves), not all of Wine.
   runPatches =
     lib.optional writeWatchOutsideLock ./wine-virtual-writewatch.patch
-    ++ lib.optional fastQpc ./wine-tsc-qpc.patch;
+    ++ lib.optional fastQpc ./wine-tsc-qpc.patch
+    ++ lib.optional secReserveViews ./wine-sec-reserve-views.patch;
   win32u = wine.overrideAttrs (old: {
     pname = "wine-win32u-victory";
     patches = (old.patches or [ ]) ++ [ ./wine-vulkan-placed-host-import.patch ];
