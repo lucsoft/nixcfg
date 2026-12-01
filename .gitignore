@@ -9,3 +9,6 @@ __pycache__/
 
 # local Lutris installer scripts, see lutris-configs/
 lutris-configs/
+
+# local list of shaders that keep XCL QA checks, see victory/wine-runner.nix
+victory/qa-shaders.txt
