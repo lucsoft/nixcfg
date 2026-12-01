@@ -17,18 +17,6 @@
   coreutils,
   # For GPU hangs: vkd3d-proton with its trace code, which VKD3D_CONFIG=breadcrumbs needs.
   vkd3dTrace ? false,
-  # vkd3d-proton's descriptor QA: a heap access of the wrong descriptor type
-  # reads a null descriptor instead. The title's compute shader
-  # 1a57b95253a5aabb reads a constant buffer from heap slots that hold
-  # textures; RADV took the texture's bits for a buffer address near 0, the
-  # wave faulted and the gfx ring hung until the kernel reset it. Off: with
-  # view heaps of 2^22 (VKD3D_VIEW_HEAP_SIZE below) VIctory keeps a raw twin
-  # of every slot and its shaders read constant buffers through it (renderer
-  # port 5), a null raw view for a texture's slot, so that read finds zeros.
-  # QA made a command buffer before every ExecuteCommandLists that the
-  # submit waited for, and checks in shaders: frame 31.3 -> 29.6 ms, no hang
-  # in a full run (2026-11-29). Turn it on again for a scene that hangs.
-  descriptorQa ? false,
   # ./wine-virtual-writewatch.patch in the Wine that runs the program. With
   # fastQpc: frame 32.9 -> 32.2 ms, the card's wait for the CPU 4.6 -> 3.9 ms
   # (one run each, 2026-11-29). The runs of 2026-11-28/29 that had found no
@@ -164,9 +152,6 @@ let
       fetchSubmodules = true;
       hash = "sha256-4EHYkhyZwrAJ52btQB//UtRTl5oNnnCpD+sNpAMMz44=";
     };
-    # The QA records' reads come from a copy in the PC's memory, not from the
-    # heap's host-visible device memory, which the CPU reads uncached: the
-    # descriptor copies spent 17 % of the process's time there.
     # Each descriptor written in one store rather than 16-byte pieces, so a
     # shader that indexes the heap never reads one half old, half new.
     # A host pointer it cannot import is an error, not memory of its own
@@ -177,16 +162,14 @@ let
       ./vkd3d-atomic-descriptor-writes.patch
       ./vkd3d-host-import-no-fallback.patch
       ./vkd3d-view-heap-size.patch
-    ]
-      ++ lib.optional descriptorQa ./vkd3d-qa-cpu-mirror.patch;
+    ];
     strictDeps = true;
     nativeBuildInputs = [ meson ninja glslang wine ]; # wine for widl
     buildInputs = [ cross.windows.pthreads ];
     mesonBuildType = "release";
     mesonFlags =
       [ "-Db_ndebug=true" ]
-      ++ lib.optional vkd3dTrace "-Denable_trace=true"
-      ++ lib.optional descriptorQa "-Denable_descriptor_qa=true";
+      ++ lib.optional vkd3dTrace "-Denable_trace=true";
     installPhase = ''
       install -Dm644 -t $out/bin libs/d3d12/d3d12.dll libs/d3d12core/d3d12core.dll
     '';
@@ -237,19 +220,6 @@ writeShellApplication {
     done
     ln -sf ${d3dcompiler} "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll"
     export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n''${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-  ''
-  + lib.optionalString descriptorQa ''
-    # VICTORY_DESCRIPTOR_QA=0 runs without the checks, for measuring them.
-    if [ "''${VICTORY_DESCRIPTOR_QA:-1}" != 0 ]; then
-      export VKD3D_CONFIG="descriptor_qa_checks''${VKD3D_CONFIG:+,$VKD3D_CONFIG}"
-      # Only the shaders in ./qa-shaders.txt keep the checks: in every shader
-      # they cost the card 38.5 -> 27 ms of a frame (cache room the title's
-      # data lost), and only those faulted. VICTORY_QA_ALL=1 checks them all.
-      if [ "''${VICTORY_QA_ALL:-0}" != 1 ] && [ -z "''${VKD3D_QA_HASHES:-}" ]; then
-        qa=${./qa-shaders.txt}
-        export VKD3D_QA_HASHES="Z:''${qa//\//\\}"
-      fi
-    fi
   ''
   + lib.optionalString placedHostImport ''
     export WINE_VK_PLACED_HOST_IMPORT="''${WINE_VK_PLACED_HOST_IMPORT:-1}"
