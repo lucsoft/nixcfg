@@ -1,0 +1,165 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c6f6ee8..3c96be0 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2481,6 +2481,90 @@ static HRESULT d3d12_command_allocator_allocate_init_post_indirect_command_buffe
+     return S_OK;
+ }
+ 
++/* Trim the recycled command buffers a command pool keeps across resets.
++ *
++ * RADV keeps a command buffer's IB and its upload buffer (which doubles up to 16 MiB on a big copy)
++ * for as long as the VkCommandBuffer lives: radv_reset_cmd_buffer() ignores
++ * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT, so only vkFreeCommandBuffers() and
++ * vkDestroyCommandPool() give that memory back. vkd3d-proton keeps up to 256 handles per pool
++ * across resets, each carrying whatever its largest recording needed, which adds up to gigabytes
++ * over the few hundred pools a title keeps alive. A pool only needs its high-water mark of
++ * concurrent recordings, which is far less. Three knobs, all off by default:
++ *
++ *   VKD3D_TRIM_RECYCLED=<n>     keep at most <n> recycled handles per pool (default 256, the limit
++ *                               this file has hard-coded).
++ *   VKD3D_TRIM_COLD=1           when trimming, free the handles that have been idle longest instead of
++ *                               the newest ones. Handles are reused from the back of the array, so the
++ *                               front holds the oldest, and those are the ones that once recorded a
++ *                               huge upload and kept its buffer for the life of the pool.
++ *   VKD3D_TRIM_RECREATE_POOL=1  when a pool is over the limit, destroy and re-create its
++ *                               VkCommandPool instead of freeing single handles: then every handle in
++ *                               it, the still-recycled ones included, gives its IB and upload buffer
++ *                               back. This is what VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT would
++ *                               do, and RADV does not implement that.
++ *   VKD3D_TRIM_LOG=<path>       append a counter line every <VKD3D_TRIM_LOG_EVERY> resets (default
++ *                               4096), so a run can show that this build was in use and what it did.
++ *
++ * Trimming happens only in a reset, where nothing in the pool may still be executing.
++ */
++struct d3d12_command_pool_trim_config
++{
++    size_t limit;
++    bool cold;
++    bool recreate_pool;
++    char log_path[VKD3D_PATH_MAX];
++    unsigned int log_every;
++};
++
++static struct d3d12_command_pool_trim_config trim_config = { 256, false, false, {0}, 4096 };
++static pthread_once_t trim_config_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t trim_stat_mutex = PTHREAD_MUTEX_INITIALIZER;
++static uint64_t trim_stat_resets, trim_stat_freed, trim_stat_recreated, trim_stat_max_pool;
++static FILE *trim_log_file;
++
++static void d3d12_command_pool_trim_config_init(void)
++{
++    char env[VKD3D_PATH_MAX];
++
++    if (vkd3d_get_env_var("VKD3D_TRIM_RECYCLED", env, sizeof(env)) && strlen(env))
++        trim_config.limit = strtoul(env, NULL, 0);
++
++    if (vkd3d_get_env_var("VKD3D_TRIM_COLD", env, sizeof(env)))
++        trim_config.cold = atoi(env) != 0;
++
++    if (vkd3d_get_env_var("VKD3D_TRIM_RECREATE_POOL", env, sizeof(env)))
++        trim_config.recreate_pool = atoi(env) != 0;
++
++    if (vkd3d_get_env_var("VKD3D_TRIM_LOG_EVERY", env, sizeof(env)) && atoi(env) > 0)
++        trim_config.log_every = atoi(env);
++
++    if (vkd3d_get_env_var("VKD3D_TRIM_LOG", trim_config.log_path, sizeof(trim_config.log_path)) &&
++            strlen(trim_config.log_path))
++    {
++        trim_log_file = fopen(trim_config.log_path, "a");
++        if (!trim_log_file)
++            ERR("Failed to open trim log %s.\n", trim_config.log_path);
++    }
++}
++
++static void d3d12_command_pool_trim_stat(size_t pool_count, size_t freed, bool recreated)
++{
++    pthread_mutex_lock(&trim_stat_mutex);
++    trim_stat_resets++;
++    trim_stat_freed += freed;
++    trim_stat_recreated += recreated ? 1 : 0;
++    if (pool_count > trim_stat_max_pool)
++        trim_stat_max_pool = pool_count;
++    if (trim_log_file && !(trim_stat_resets % trim_config.log_every))
++    {
++        fprintf(trim_log_file, "%" PRIu64 " resets, %" PRIu64 " handles freed, %" PRIu64
++                " pools re-created, max recycled %" PRIu64 " per pool, this pool %zu\n",
++                trim_stat_resets, trim_stat_freed, trim_stat_recreated, trim_stat_max_pool, pool_count);
++        fflush(trim_log_file);
++    }
++    pthread_mutex_unlock(&trim_stat_mutex);
++}
++
+ static void d3d12_command_allocator_free_vk_command_buffer(
+         struct d3d12_command_allocator *allocator,
+         struct d3d12_command_allocator_command_pool *pool,
+@@ -2508,9 +2592,13 @@ static HRESULT d3d12_command_allocator_reset_command_pool(
+         struct d3d12_command_allocator_command_pool *pool)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+-    const size_t recycled_command_list_limit = 256;
++    size_t recycled_command_list_limit, recycled_before_trim, freed = 0;
++    VkCommandPoolCreateInfo pool_create_info;
+     VkResult vr;
+ 
++    pthread_once(&trim_config_once, d3d12_command_pool_trim_config_init);
++    recycled_command_list_limit = trim_config.limit;
++
+     if (!pool->vk_command_pool)
+         return S_OK;
+ 
+@@ -2525,16 +2613,49 @@ static HRESULT d3d12_command_allocator_reset_command_pool(
+ 
+     pool->recycled.command_buffer_count += pool->pending.command_buffer_count;
+     pool->pending.command_buffer_count = 0;
++    recycled_before_trim = pool->recycled.command_buffer_count;
+ 
+-    /* Don't retain a ridiculous number of command buffer handles to avoid stressing the command pool. */
+-    if (pool->recycled.command_buffer_count > recycled_command_list_limit)
++    if (trim_config.recreate_pool && recycled_before_trim > recycled_command_list_limit)
+     {
+-        VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool,
+-                pool->recycled.command_buffer_count - recycled_command_list_limit,
+-                pool->recycled.command_buffers + recycled_command_list_limit));
++        memset(&pool_create_info, 0, sizeof(pool_create_info));
++        pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++        pool_create_info.queueFamilyIndex = pool->vk_family_index;
++
++        VK_CALL(vkDestroyCommandPool(device->vk_device, pool->vk_command_pool, NULL));
++        pool->recycled.command_buffer_count = 0;
++        pool->vk_command_pool = VK_NULL_HANDLE;
++
++        if ((vr = VK_CALL(vkCreateCommandPool(device->vk_device, &pool_create_info, NULL,
++                &pool->vk_command_pool))) < 0)
++        {
++            d3d12_command_pool_trim_stat(recycled_before_trim, recycled_before_trim, true);
++            WARN("Failed to re-create command pool, vr %d.\n", vr);
++            return hresult_from_vk_result(vr);
++        }
++
++        /* A fresh pool has nothing to reset. */
++        d3d12_command_pool_trim_stat(recycled_before_trim, recycled_before_trim, true);
++        return S_OK;
++    }
++
++    /* Don't retain a ridiculous number of command buffer handles to avoid stressing the command pool. */
++    if (recycled_before_trim > recycled_command_list_limit)
++    {
++        VkCommandBuffer *handles = pool->recycled.command_buffers +
++                (trim_config.cold ? 0 : recycled_command_list_limit);
++
++        freed = recycled_before_trim - recycled_command_list_limit;
++        VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool, freed, handles));
++        /* Freeing from the front leaves the survivors at the back: move them down so the next
++         * allocation still pops the most recently freed handle. */
++        if (trim_config.cold)
++            memmove(pool->recycled.command_buffers, handles + freed,
++                    recycled_command_list_limit * sizeof(*handles));
+         pool->recycled.command_buffer_count = recycled_command_list_limit;
+     }
+ 
++    d3d12_command_pool_trim_stat(recycled_before_trim, freed, false);
++
+     /* The intent here is to recycle memory, so do not use RELEASE_RESOURCES_BIT here. */
+     if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, pool->vk_command_pool, 0))))
+     {
