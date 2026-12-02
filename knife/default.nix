@@ -1,27 +1,25 @@
 { lib, stdenv, fetchurl, autoPatchelfHook, makeWrapper, copyDesktopItems
-, makeDesktopItem, libxkbcommon, libxcb, libx11, libxcursor, libxi
-, libglvnd, wayland, libpulseaudio, alsa-lib, xdg-utils }:
+, makeDesktopItem, libxkbcommon, libxcb, libx11, libdrm, libgbm, libglvnd
+, vulkan-loader, wayland, libpulseaudio, alsa-lib, xdg-utils }:
 
-# The Knife ships as a prebuilt tarball that installs itself into
-# ~/.local. Its binaries find their helpers next to /proc/self/exe, so they
-# stay together in one directory. Graphics, input and audio libraries are
-# dlopened, hence runtimeDependencies rather than NEEDED entries. The URL
-# always serves the newest preview, so the hash breaks on every release;
-# the version is whatever channels.json in the same folder says.
+# The Knife ships as a single prebuilt binary that only links libc and
+# libm; graphics, input and audio libraries are all dlopened, hence
+# runtimeDependencies. The URL always serves the newest preview, so the
+# hash breaks on every release; the version is whatever channels.json in
+# the same folder says.
 stdenv.mkDerivation rec {
   pname = "the-knife";
-  version = "0.2.1";
+  version = "0.2.22";
 
   src = fetchurl {
     url = "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz";
-    hash = "sha256-j5WWLc6CqiDJTDqat+bl7U4UEU53CVHGy4efLAWPWxw=";
+    hash = "sha256-wtkdIEcJvWLDSESSm7NMs7NCI0LHHv7aP875HKhRPxM=";
   };
 
   nativeBuildInputs = [ autoPatchelfHook makeWrapper copyDesktopItems ];
-  buildInputs = [ stdenv.cc.cc.lib libxkbcommon libxcb ];
 
   runtimeDependencies = [
-    libxkbcommon libxcb libx11 libxcursor libxi libglvnd wayland
+    libxkbcommon libxcb libx11 libdrm libgbm libglvnd vulkan-loader wayland
     libpulseaudio alsa-lib
   ];
 
@@ -29,24 +27,21 @@ stdenv.mkDerivation rec {
 
   installPhase = ''
     runHook preInstall
-    # The bundled xkbcommon/xcb copies give way to nixpkgs'.
-    rm -r lib install.sh net.paperclover.knife.preview.desktop
-    mkdir -p $out/lib/knife-preview
-    cp -r . $out/lib/knife-preview
+    install -Dm755 knife $out/libexec/knife
     install -Dm644 knife.png \
-      $out/share/icons/hicolor/64x64/apps/net.paperclover.knife.preview.png
-    makeWrapper $out/lib/knife-preview/knife-preview $out/bin/knife-preview \
+      $out/share/icons/hicolor/1024x1024/apps/net.paperclover.knife.png
+    makeWrapper $out/libexec/knife $out/bin/knife \
       --prefix PATH : ${lib.makeBinPath [ xdg-utils ]}
     runHook postInstall
   '';
 
   desktopItems = [
     (makeDesktopItem {
-      name = "net.paperclover.knife.preview";
+      name = "net.paperclover.knife";
       desktopName = "The Knife";
-      exec = "knife-preview";
-      icon = "net.paperclover.knife.preview";
-      startupWMClass = "net.paperclover.knife.preview";
+      exec = "knife";
+      icon = "net.paperclover.knife";
+      startupWMClass = "net.paperclover.knife";
       categories = [ "Development" ];
     })
   ];
@@ -57,6 +52,6 @@ stdenv.mkDerivation rec {
     license = lib.licenses.unfree;
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
     platforms = [ "x86_64-linux" ];
-    mainProgram = "knife-preview";
+    mainProgram = "knife";
   };
 }
