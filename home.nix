@@ -207,6 +207,7 @@ in
     # CLI
     btop
     fastfetch
+    gh
     claude-code   # from unstable: stable falls far behind upstream
     unstable.codex   # same reason as claude-code
     pi-coding-agent
