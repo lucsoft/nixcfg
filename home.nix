@@ -168,7 +168,6 @@ in
     markview
     epic-games-launcher
     resources
-    lmstudio
     gnome-boxes
     swtpm   # Boxes' session libvirtd looks for it on PATH, not the system one's
 
@@ -257,9 +256,6 @@ in
 
   # The stylesheet the extension above reads.
   xdg.configFile."gnome-shell/gnome-shell.css".source = ./gnome-shell.css;
-
-  # Offers LM Studio's local models in pi's /model
-  home.file.".pi/agent/extensions/lmstudio.ts".source = ./pi/lmstudio.ts;
 
   # The OpenRouter key stays in the GNOME keyring, not in this public repo;
   # pi asks for it on every request. Store it once with
