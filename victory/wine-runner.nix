@@ -41,6 +41,15 @@
   # nothing else (hmm_vma_walk_pmd, 2026-11-29), the intro ran at half speed
   # and the title never got past its loading screen.
   placedHostImport ? true,
+  # ./wine-vulkan-placed-host-import-vram.patch on top of the one above: with
+  # WINE_VK_PLACED_HOST_IMPORT_VRAM=<MB> (1: any size) a placed host import up to
+  # that size gets device-local host-visible memory (VRAM through a resizable BAR)
+  # instead of system memory, so the GPU reads it without crossing PCIe;
+  # WINE_VK_PLACED_HOST_IMPORT_VRAM_RANGE=<lo>-<hi> (hex) does it for the imports whose
+  # pointer lies in that range (XCL_UMA_IMPORT_SPLIT imports the window in pieces). Off unless
+  # a variable is set; the option only builds it in (XCL's PCIe-latency A/B,
+  # 2026-12-02).
+  placedHostImportVram ? false,
 }:
 
 let
@@ -57,7 +66,8 @@ let
     ++ lib.optional secReserveViews ./wine-sec-reserve-views.patch;
   win32u = wine.overrideAttrs (old: {
     pname = "wine-win32u-victory";
-    patches = (old.patches or [ ]) ++ [ ./wine-vulkan-placed-host-import.patch ];
+    patches = (old.patches or [ ]) ++ [ ./wine-vulkan-placed-host-import.patch ]
+      ++ lib.optional placedHostImportVram ./wine-vulkan-placed-host-import-vram.patch;
     outputs = [ "out" ];
     buildFlags = [ "dlls/win32u/win32u.so" ];
     installPhase = ''

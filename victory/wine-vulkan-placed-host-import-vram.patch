@@ -1,0 +1,91 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 657e2ea..558aed3 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -26,6 +26,9 @@
+ 
+ #include <dlfcn.h>
+ #include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+@@ -688,6 +691,56 @@ static BOOL placed_import_wanted(void)
+     return wanted;
+ }
+ 
++/* WINE_VK_PLACED_HOST_IMPORT_VRAM=<MB>: a placed host import (above) of at most that
++ * many MB (1: of any size) gets device-local, host-visible memory - video memory the CPU
++ * reaches through a resizable BAR - instead of the system memory its import asked for, so
++ * the GPU reads it without crossing the bus. The CPU then reads it uncached through the
++ * BAR. Off when unset or 0. */
++static UINT64 placed_vram_limit(void)
++{
++    static LONGLONG limit = -1;
++    if (limit < 0)
++    {
++        const char *v = getenv( "WINE_VK_PLACED_HOST_IMPORT_VRAM" );
++        unsigned long long mb = v && *v ? strtoull( v, NULL, 10 ) : 0;
++        limit = mb == 0 ? 0 : mb == 1 ? (LONGLONG)(~0ull >> 1) : (LONGLONG)(mb << 20);
++    }
++    return limit;
++}
++
++/* WINE_VK_PLACED_HOST_IMPORT_VRAM_RANGE=<lo>-<hi> (hex addresses): a placed host import
++ * whose pointer lies in [lo, hi) gets device-local memory too, whatever its size, so a program
++ * that imports its memory in pieces can choose the pieces. */
++static BOOL placed_vram_in_range( const void *pointer )
++{
++    static UINT64 lo, hi;
++    static int parsed;
++    UINT_PTR p = (UINT_PTR)pointer;
++    if (!parsed)
++    {
++        const char *v = getenv( "WINE_VK_PLACED_HOST_IMPORT_VRAM_RANGE" ), *dash;
++        if (v && (dash = strchr( v, '-' )))
++        {
++            lo = strtoull( v, NULL, 16 );
++            hi = strtoull( dash + 1, NULL, 16 );
++        }
++        parsed = 1;
++    }
++    return lo < hi && p >= lo && p < hi;
++}
++
++/* The first device-local, host-visible, host-coherent memory type, -1 if none. */
++static int placed_vram_type( struct vulkan_physical_device *physical_device )
++{
++    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    uint32_t i;
++
++    for (i = 0; i < physical_device->memory_properties.memoryTypeCount; i++)
++        if ((physical_device->memory_properties.memoryTypes[i].propertyFlags & want) == want) return i;
++    return -1;
++}
++
+ static BOOL placed_import_supported( struct vulkan_physical_device *physical_device )
+ {
+     struct vulkan_instance *instance = physical_device->instance;
+@@ -1003,6 +1056,19 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
+         }
+     }
+ 
++    if (placed_pointer && (alloc_info->allocationSize <= placed_vram_limit() || placed_vram_in_range( placed_pointer )))
++    {
++        int type = placed_vram_type( physical_device );
++        if (type >= 0)
++        {
++            fprintf( stderr, "winevulkan: placed host import %p (%llu MB) in device-local memory type %d instead of %u\n",
++                     placed_pointer, (unsigned long long)(alloc_info->allocationSize >> 20), type, alloc_info->memoryTypeIndex );
++            alloc_info->memoryTypeIndex = type;
++        }
++        else fprintf( stderr, "winevulkan: no device-local host-visible memory type (resizable BAR off?): %p stays in system memory\n",
++                      placed_pointer );
++    }
++
+     /* For host visible memory, we try to use VK_EXT_external_memory_host on wow64 to ensure that mapped pointer is 32-bit. */
+     mem_flags = physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
+     if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
