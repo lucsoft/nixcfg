@@ -1,0 +1,48 @@
+dxil-spirv: accept groupshared pointers as function parameters
+
+A DXIL function with a pointer parameter in address space 3 (groupshared)
+reached get_type_id() on the pointer type, which logs "Cannot reliably
+convert LLVM pointer type, we cannot differentiate between Function and
+Private." and calls std::terminate(): the game process dies. Address
+space 0 parameters were already mapped to Function; address space 3 is
+unambiguous, so map it to Workgroup. The arguments are often element
+pointers into a groupshared array (an OpAccessChain, not the OpVariable),
+which logical addressing allows only with VariablePointers, so declare it
+(vkd3d-proton enables the Vulkan 1.1 feature where the driver has it).
+
+XCL's DXIL translator emits such helpers since xcl-dev/xcl#3655
+(xcl.spin.wait, xcl.barrier.arrive); #3707 inlines them on XCL's side.
+Checked offline: 62 shaders of a run, the 8 that terminated now convert
+and pass spirv-val.
+
+--- a/subprojects/dxil-spirv/dxil_converter.cpp	2026-12-03 10:12:59.487426776 +0100
++++ b/subprojects/dxil-spirv/dxil_converter.cpp	2026-12-03 10:12:59.489045925 +0100
+@@ -8593,6 +8593,16 @@
+ 				arg_types.push_back(
+ 				    builder().makePointer(spv::StorageClassFunction, get_type_id(param_type->getPointerElementType())));
+ 			}
++			else if (param_type->getTypeID() == llvm::Type::TypeID::PointerTyID &&
++			         DXIL::AddressSpace(param_type->getPointerAddressSpace()) == DXIL::AddressSpace::GroupShared)
++			{
++				// Address space 3 is unambiguous: Workgroup. An element pointer as the argument
++				// (not the variable itself) needs VariablePointers in logical addressing.
++				builder().addExtension("SPV_KHR_variable_pointers");
++				builder().addCapability(spv::CapabilityVariablePointers);
++				arg_types.push_back(
++				    builder().makePointer(spv::StorageClassWorkgroup, get_type_id(param_type->getPointerElementType())));
++			}
+ 			else
+ 				arg_types.push_back(get_type_id(param_type));
+ 		}
+@@ -8617,6 +8627,11 @@
+ 			{
+ 				handle_to_storage_class[&*arg_iter] = spv::StorageClassFunction;
+ 			}
++			else if (arg_iter->getType()->getTypeID() == llvm::Type::TypeID::PointerTyID &&
++			         DXIL::AddressSpace(arg_iter->getType()->getPointerAddressSpace()) == DXIL::AddressSpace::GroupShared)
++			{
++				handle_to_storage_class[&*arg_iter] = spv::StorageClassWorkgroup;
++			}
+ 		}
+ 
+ 		auto visit_order = build_function_bb_visit_order_and_register(leaf_func, pool);

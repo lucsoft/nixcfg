@@ -119,6 +119,9 @@ let
     patches = [
       ./vkd3d-proton-accept-foreign-vtables.patch
       ./trim.patch
+      # dxil-spirv ends the process (std::terminate) on a groupshared pointer parameter,
+      # which XCL's translated compute shaders have without xcl-dev/xcl#3707.
+      ./dxil-spirv-groupshared-params.patch
     ];
     strictDeps = true;
     nativeBuildInputs = [ meson ninja glslang wine ]; # wine for widl
