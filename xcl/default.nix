@@ -3,6 +3,7 @@
 # setup follows ivall/xcl#175.
 {
   lib,
+  callPackage,
   pkgsCross,
   applyPatches,
   stdenvNoCC,
@@ -21,6 +22,18 @@
   vulkanDriver ? null,
   # For GPU hangs: vkd3d-proton with its trace code, which VKD3D_CONFIG=breadcrumbs needs.
   vkd3dTrace ? false,
+  # vkd3d-proton's descriptor QA: a heap access of the wrong type, or to a destroyed
+  # resource, reads a null descriptor instead of hanging the GPU (VIctory's runner too).
+  # XCL_NIX_QA=0 at run time leaves the checks off.
+  descriptorQa ? false,
+  # The diff on top of the pinned source. Default: the local stack below. ~/xcl-nix's
+  # build.sh passes one per build (its patches/mN.patch).
+  stackPatch ? ./xcl-local-stack.patch,
+  # The Wine to run under: ../xbox-wine (default; its win32u turns vkd3d's host-pointer imports
+  # into driver memory mapped at the pointer, WINE_VK_PLACED_HOST_IMPORT, so amdgpu gets no
+  # userptr to walk at every submission; its ntdll and wineserver patches come along), built from
+  # the same wineWow64Packages as this package. null: stock staging.
+  wineRunner ? callPackage ../xbox-wine { inherit wineWow64Packages; },
 }:
 
 let
@@ -28,6 +41,7 @@ let
   # Staging carries the userfaultfd write watches; without them vkd3d-proton
   # silently gives the GPU its own copy of title memory.
   wine = wineWow64Packages.staging;
+  runWine = if wineRunner == null then wine else wineRunner.passthru.wineRun;
 
   # Patched before the build rather than in it, so Cargo reads the patched Cargo.lock: #688
   # makes windows-core a direct dependency.
@@ -35,7 +49,7 @@ let
     name = "xcl-source";
     inherit src;
     patches = [
-      # One diff of the local stack on top of the pin, rebuilt from a branch of open PRs:
+      # The default stackPatch: one diff of the local stack on top of the pin, rebuilt from a branch of open PRs:
       # #1398 (GVN-off retry for refused compute PSOs), #871's memory commit (no write watch on
       # the coherent window under Wine), #684, #688, #1044, #1385, #1580, #2009
       # (XCL_COHERENT_HEAPS=sparse:N, with #1993's copy-back lanes), #1428 (dispatches past 65 535
@@ -47,7 +61,7 @@ let
       # before it), #794, a bound on sparse waits (XCL_SPARSE_WAIT_MS), XCL_GPU_WAIT_TIMEOUT_MS
       # actually used by the GPU wait watchdog, and local hang diagnostics. See ivall/xcl#505 for
       # why each one is here.
-      ./xcl-local-stack.patch
+      stackPatch
     ];
   };
 
@@ -57,6 +71,9 @@ let
     src = xclSrc;
     cargoLock.lockFile = "${xclSrc}/Cargo.lock";
     cargoBuildFlags = [ "--package" "xcl" ];
+    # mimalloc's C thread-locals are emulated TLS with this GCC, whose emutls (libgcc_eh) calls
+    # into mcfgthread; Rust links with -nodefaultlibs, so the static library is named here.
+    RUSTFLAGS = "-L native=${cross.windows.mcfgthreads}/lib -C link-arg=-l:libmcfgthread.a -C link-arg=-lntdll -C link-arg=-lkernel32";
     # Windows executables; they cannot run on the build host.
     doCheck = false;
   };
@@ -102,32 +119,45 @@ let
     };
     # ivall/xcl#775: v3.1's dxil-spirv loops forever or overflows the stack on some of a
     # retail game's compute programs while its world loads, until the game's watchdog
-    # ends it. This newer commit structures them.
+    # ends it; 53aac418 crashes in one of its compute PSO builds, older ones segfault on main's
+    # direct DXIL (xcl-dev/xcl#1860). Upstream master of 2026-12-02: the structurizer rewrite,
+    # bounded recursion (fcafdb1), insertvalue (4096eb8, Xbox DXC's 64-bit values) and the
+    # extractvalue fix (42537c6) that XCL's cmpxchg results need.
     postUnpack = ''
       rm -rf source/subprojects/dxil-spirv
       cp -r ${
         fetchFromGitHub {
           owner = "HansKristian-Work";
           repo = "dxil-spirv";
-          rev = "53aac41815f8203dff4e081969438ed5063dbff3";
+          rev = "7ce4a2d2aae92fd4a078c10a59178bafa0668af0";
           fetchSubmodules = true;
-          hash = "sha256-+2+mkqOvWb0lZmQrm6FR/JKmeswygRpI6dHz3mPa7bY=";
+          hash = "sha256-jaAEo1NIyMRoJfMm3y9Oxx0ccW+hNy4z3VrME8Rji6k=";
         }
       } source/subprojects/dxil-spirv
       chmod -R u+w source/subprojects/dxil-spirv
     '';
     patches = [
       ./vkd3d-proton-accept-foreign-vtables.patch
+      # RADV keeps a command buffer's IB and upload buffer (up to 16 MiB) until its
+      # VkCommandPool goes: with VKD3D_TRIM_RECYCLED / VKD3D_TRIM_RECREATE_POOL (set below)
+      # an allocator's pool is re-created once it holds more than that many recycled command
+      # buffers. In a GTA VI world the driver-side memory stays at ~2.6 GB instead of
+      # growing to 4 GB in 600 s.
       ./trim.patch
       # dxil-spirv ends the process (std::terminate) on a groupshared pointer parameter,
-      # which XCL's translated compute shaders have without xcl-dev/xcl#3707.
+      # which XCL's translated compute shaders have since xcl-dev/xcl#3655 (until #3707
+      # inlines them): the game exits 3 while it builds its pipelines.
       ./dxil-spirv-groupshared-params.patch
-    ];
+    ]
+      # With the runner, an import that fails is an error rather than memory of
+      # vkd3d's own that XCL would take for the pages at the address.
+      ++ lib.optional (wineRunner != null) ../xbox-wine/vkd3d-host-import-no-fallback.patch;
     strictDeps = true;
     nativeBuildInputs = [ meson ninja glslang wine ]; # wine for widl
     buildInputs = [ cross.windows.pthreads ];
     mesonBuildType = "release";
-    mesonFlags = [ "-Db_ndebug=true" ] ++ lib.optional vkd3dTrace "-Denable_trace=true";
+    mesonFlags = [ "-Db_ndebug=true" ] ++ lib.optional vkd3dTrace "-Denable_trace=true"
+      ++ lib.optional descriptorQa "-Denable_descriptor_qa=true";
     installPhase = ''
       install -Dm644 -t $out/bin libs/d3d12/d3d12.dll libs/d3d12core/d3d12core.dll
     '';
@@ -136,11 +166,19 @@ in
 
 writeShellApplication {
   name = "xcl";
-  runtimeInputs = [ wine coreutils ];
-  passthru = { inherit xcl dxc dxvk vkd3d-proton; };
+  runtimeInputs = [ runWine coreutils ];
+  passthru = { inherit xcl dxc dxvk vkd3d-proton; wine = runWine;
+    wineserver = if wineRunner == null then runWine else wineRunner.passthru.wineserver; };
   text = ''
     export WINEPREFIX="''${XCL_WINEPREFIX:-''${XDG_DATA_HOME:-$HOME/.local/share}/xcl/prefix}"
     export WINEDEBUG="''${WINEDEBUG:--all}"
+  ''
+  + lib.optionalString (wineRunner != null) ''
+    # Wine starts the server beside its own binary, so the patched one first.
+    ${wineRunner.passthru.wineserver}/bin/wineserver -p10
+    export WINE_VK_PLACED_HOST_IMPORT="''${WINE_VK_PLACED_HOST_IMPORT:-1}"
+  ''
+  + ''
 
     if [ ! -f "$WINEPREFIX/system.reg" ]; then
       mkdir -p "$WINEPREFIX"
@@ -168,14 +206,21 @@ writeShellApplication {
     export MESA_SHADER_CACHE_MAX_SIZE="''${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
 
     # Give RADV back the buffers held by pools with more than four recycled handles.
-    export VKD3D_TRIM_RECYCLED=4
-    export VKD3D_TRIM_RECREATE_POOL=1
+    export VKD3D_TRIM_RECYCLED="''${VKD3D_TRIM_RECYCLED:-4}"
+    export VKD3D_TRIM_RECREATE_POOL="''${VKD3D_TRIM_RECREATE_POOL:-1}"
 
     # A retail game's crash reporter sends minidumps out.
     export XCL_NETWORK="''${XCL_NETWORK:-0}"
 
     # vkd3d-proton tells shared fences apart by vtable too.
     export VKD3D_CONFIG="ignore_shared_fence''${VKD3D_CONFIG:+,$VKD3D_CONFIG}"
+  ''
+  + lib.optionalString descriptorQa ''
+    if [ "''${XCL_NIX_QA:-1}" != 0 ]; then
+      export VKD3D_CONFIG="descriptor_qa_checks,$VKD3D_CONFIG"
+    fi
+  ''
+  + ''
     export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n''${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
     export XCL_DXC_DIR="''${XCL_DXC_DIR:-Z:${lib.replaceStrings [ "/" ] [ "\\" ] "${dxc}/bin"}}"
 

@@ -1,7 +1,8 @@
-# The Wine side of ./package.nix, apart from any program: Wine staging with
-# a faster wineserver, vkd3d-proton for D3D12, DXVK's dxgi and Microsoft's
-# d3dcompiler_47. `victory-wine <exe> [args...]` runs a Windows program in
-# $WINEPREFIX with them.
+# xbox-wine: the Wine stack for running Xbox titles through a translation layer (XCL, VIctory):
+# Wine staging with its patches (write watches, fast QPC, view reservation, placed host imports),
+# a faster wineserver, vkd3d-proton for D3D12, DXVK's dxgi and Microsoft's d3dcompiler_47.
+# `victory-wine <exe> [args...]` runs a Windows program in $WINEPREFIX with them. ../victory and
+# ../xcl take it as their wineRunner and only set its options.
 {
   lib,
   pkgsCross,
