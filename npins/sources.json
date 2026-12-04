@@ -87,7 +87,7 @@
     "rex": {
       "type": "Tarball",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
-      "hash": "sha256-52aUJUzMub7btGorbGpbhW9vkuyM7jB7AxvbTVXdJ0w="
+      "hash": "sha256-jRrQUVnQFoePGQUR1LOZO81jphSvXAgKvF2Cni14Pvk="
     },
     "steamos-manager": {
       "type": "GitRelease",
