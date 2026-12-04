@@ -44,6 +44,7 @@ let
 
   the-knife = pkgs.callPackage ./knife { };
   topf = pkgs.callPackage ./topf { };
+  talosctl = pkgs.callPackage ./talosctl { };
 
   # T3 Code calls its window com.t3tools.T3Code, while the package's
   # launcher expects "t3code", so GNOME showed the open window as a second,
@@ -209,6 +210,7 @@ in
     fastfetch
     gh
     topf
+    talosctl   # pinned to the Talos release the machines run
     claude-code   # from unstable: stable falls far behind upstream
     unstable.codex   # same reason as claude-code
     pi-coding-agent
