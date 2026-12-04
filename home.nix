@@ -211,6 +211,8 @@ in
     gh
     topf
     talosctl   # pinned to the Talos release the machines run
+    sops   # topf decrypts SOPS-encrypted secrets and patches through it
+    age
     claude-code   # from unstable: stable falls far behind upstream
     unstable.codex   # same reason as claude-code
     pi-coding-agent
