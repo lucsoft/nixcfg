@@ -39,9 +39,9 @@
       },
       "branch": "main",
       "submodules": false,
-      "revision": "5ffc9e7498b8d893fa33122bb994249a723e788b",
-      "url": "https://github.com/oxcl/nix-flake-helium-browser/archive/5ffc9e7498b8d893fa33122bb994249a723e788b.tar.gz",
-      "hash": "sha256-cAJyi5Bzj0NmeG0Li2VvLFcAsM0Wf7VBHjCX+kj/nvY="
+      "revision": "8586f6e27519702bf8b49bbbd1ed880a061d9e3d",
+      "url": "https://github.com/oxcl/nix-flake-helium-browser/archive/8586f6e27519702bf8b49bbbd1ed880a061d9e3d.tar.gz",
+      "hash": "sha256-trbiA7FU1ee852nC5YO1+TXZgkmWZtzmeWZU9BFWefA="
     },
     "home-manager": {
       "type": "Git",
@@ -52,9 +52,9 @@
       },
       "branch": "release-26.05",
       "submodules": false,
-      "revision": "6480d7d8533b88c78cc6dcda395ab89cd546e450",
-      "url": "https://github.com/nix-community/home-manager/archive/6480d7d8533b88c78cc6dcda395ab89cd546e450.tar.gz",
-      "hash": "sha256-XYoMPsqRFZ6jOaYI1KAAu8fzqif4tkCX8mhEKrViDXQ="
+      "revision": "8427ce843886296bcba163ed3c6ed4368a676362",
+      "url": "https://github.com/nix-community/home-manager/archive/8427ce843886296bcba163ed3c6ed4368a676362.tar.gz",
+      "hash": "sha256-x/SIRUpSU0EhjeubHPUexVVUCHiPXn2sgLF+W106x8M="
     },
     "markview": {
       "type": "GitRelease",
@@ -75,19 +75,19 @@
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.05",
-      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15079.0dc498bfe49b/nixexprs.tar.xz",
-      "hash": "sha256-RThZ6/XvhVczW74iClJaGo9+fXjvfm5mvvzTy6hrcYU="
+      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15675.3c1b4aef12b6/nixexprs.tar.xz",
+      "hash": "sha256-TrIgIRbebWgLXtGxWebQQ3+/421M7x6bwvyOfuLiz8o="
     },
     "nixpkgs-unstable": {
       "type": "Channel",
       "name": "nixos-unstable",
-      "url": "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1125864.2786a2a72088/nixexprs.tar.xz",
-      "hash": "sha256-pAEASBc6wof0S58XcSEdZoQ2iFQDkCnZwH+wFLrkd1Q="
+      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1137158.f13cc2263db2/nixexprs.tar.xz",
+      "hash": "sha256-JrxHJS0a3/yfWFvNxtZHtzHxy4xkAbDoJtRHNwe8sEE="
     },
     "rex": {
       "type": "Tarball",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
-      "hash": "sha256-jRrQUVnQFoePGQUR1LOZO81jphSvXAgKvF2Cni14Pvk="
+      "hash": "sha256-wWlxwV5M4erEraQMDWEPqx6ZDqjuM3GWtJhIfIz06Gg="
     },
     "steamos-manager": {
       "type": "GitRelease",
@@ -104,6 +104,11 @@
       "revision": "a0d399defebd60db30ba38325d9cf47dbda49bee",
       "url": "https://gitlab.steamos.cloud/api/v4/projects/holo%2Fsteamos-manager/repository/archive.tar.gz?sha=v26.4.1",
       "hash": "sha256-NVbYXZOd7+cUf0wDqptoHUBzHN/ukctcltir2axvAJo="
+    },
+    "the-knife": {
+      "type": "Tarball",
+      "url": "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz",
+      "hash": "sha256-aFzxAa9NXk7efkWkgagEJym4z7UvcaqrXWmxMS0ZLSo="
     }
   },
   "version": 7
