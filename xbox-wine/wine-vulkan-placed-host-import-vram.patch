@@ -12,7 +12,7 @@ index 657e2ea..558aed3 100644
  #include <sys/mman.h>
  #include <unistd.h>
  
-@@ -688,6 +691,56 @@ static BOOL placed_import_wanted(void)
+@@ -688,6 +691,89 @@ static BOOL placed_import_wanted(void)
      return wanted;
  }
  
@@ -54,6 +54,39 @@ index 657e2ea..558aed3 100644
 +    return lo < hi && p >= lo && p < hi;
 +}
 +
++/* WINE_VK_PLACED_HOST_IMPORT_VRAM_FILE=<path>: a placed host import whose pointer lies in one
++ * of the ranges the file lists, one "<lo>-<hi>" (hex addresses) a line, gets device-local memory
++ * too. The file is read at each placed import, so a program can choose each import's memory as
++ * it goes (xcl.exe writes it before an import and empties it after). */
++static BOOL placed_vram_in_file( const void *pointer )
++{
++    static const char *path;
++    static int looked;
++    char line[128];
++    UINT_PTR p = (UINT_PTR)pointer;
++    BOOL in = FALSE;
++    FILE *f;
++
++    if (!looked)
++    {
++        path = getenv( "WINE_VK_PLACED_HOST_IMPORT_VRAM_FILE" );
++        looked = 1;
++    }
++    if (!path || !*path || !(f = fopen( path, "r" ))) return FALSE;
++    while (!in && fgets( line, sizeof(line), f ))
++    {
++        char *dash = strchr( line, '-' );
++        UINT64 lo, hi;
++
++        if (!dash) continue;
++        lo = strtoull( line, NULL, 16 );
++        hi = strtoull( dash + 1, NULL, 16 );
++        in = lo < hi && p >= lo && p < hi;
++    }
++    fclose( f );
++    return in;
++}
++
 +/* The first device-local, host-visible, host-coherent memory type, -1 if none. */
 +static int placed_vram_type( struct vulkan_physical_device *physical_device )
 +{
@@ -69,11 +102,12 @@ index 657e2ea..558aed3 100644
  static BOOL placed_import_supported( struct vulkan_physical_device *physical_device )
  {
      struct vulkan_instance *instance = physical_device->instance;
-@@ -1003,6 +1056,19 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
+@@ -1003,6 +1089,20 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
          }
      }
  
-+    if (placed_pointer && (alloc_info->allocationSize <= placed_vram_limit() || placed_vram_in_range( placed_pointer )))
++    if (placed_pointer && (alloc_info->allocationSize <= placed_vram_limit() || placed_vram_in_range( placed_pointer ) ||
++                           placed_vram_in_file( placed_pointer )))
 +    {
 +        int type = placed_vram_type( physical_device );
 +        if (type >= 0)

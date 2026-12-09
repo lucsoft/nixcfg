@@ -47,7 +47,9 @@
   # that size gets device-local host-visible memory (VRAM through a resizable BAR)
   # instead of system memory, so the GPU reads it without crossing PCIe;
   # WINE_VK_PLACED_HOST_IMPORT_VRAM_RANGE=<lo>-<hi> (hex) does it for the imports whose
-  # pointer lies in that range (XCL_UMA_IMPORT_SPLIT imports the window in pieces). Off unless
+  # pointer lies in that range (XCL_UMA_IMPORT_SPLIT imports the window in pieces), and
+  # WINE_VK_PLACED_HOST_IMPORT_VRAM_FILE=<path> for those in the ranges the file lists, read at
+  # each placed import (XCL_UMA_AUTO_VRAM=apply writes it before each import). Off unless
   # a variable is set; the option only builds it in (XCL's PCIe-latency A/B,
   # 2026-12-02).
   placedHostImportVram ? false,
