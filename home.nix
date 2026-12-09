@@ -43,6 +43,8 @@ let
   markview = unstable.callPackage ./markview { src = sources.markview; };
 
   the-knife = pkgs.callPackage ./knife { };
+  # AMD Radeon Developer Tool Suite: RGP for the .rgp captures of ~/xcl-nix/tools/frame-trace.sh
+  rdts = pkgs.callPackage ./rdts { };
   topf = pkgs.callPackage ./topf { };
   talosctl = pkgs.callPackage ./talosctl { };
 
@@ -159,6 +161,7 @@ in
   home.packages = with pkgs; [
     # Apps
     vscode
+    rdts
     discord
     signal-desktop
     gnome-secrets
