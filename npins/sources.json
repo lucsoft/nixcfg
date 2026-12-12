@@ -39,9 +39,9 @@
       },
       "branch": "main",
       "submodules": false,
-      "revision": "8586f6e27519702bf8b49bbbd1ed880a061d9e3d",
-      "url": "https://github.com/oxcl/nix-flake-helium-browser/archive/8586f6e27519702bf8b49bbbd1ed880a061d9e3d.tar.gz",
-      "hash": "sha256-trbiA7FU1ee852nC5YO1+TXZgkmWZtzmeWZU9BFWefA="
+      "revision": "8d7d83c3a3f3ba0b810a211f33664d6e49f4d412",
+      "url": "https://github.com/oxcl/nix-flake-helium-browser/archive/8d7d83c3a3f3ba0b810a211f33664d6e49f4d412.tar.gz",
+      "hash": "sha256-2NkKnliVpp60sgF4/u5adZOU20A3Jfz0x4WuoxfxR7w="
     },
     "home-manager": {
       "type": "Git",
@@ -75,19 +75,19 @@
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.05",
-      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15675.3c1b4aef12b6/nixexprs.tar.xz",
-      "hash": "sha256-TrIgIRbebWgLXtGxWebQQ3+/421M7x6bwvyOfuLiz8o="
+      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15885.d80303f81960/nixexprs.tar.xz",
+      "hash": "sha256-II7rloIL0khsQcH7Sym6bA0BwzdWmdboUrTLPbq8pxM="
     },
     "nixpkgs-unstable": {
       "type": "Channel",
       "name": "nixos-unstable",
-      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1137158.f13cc2263db2/nixexprs.tar.xz",
-      "hash": "sha256-JrxHJS0a3/yfWFvNxtZHtzHxy4xkAbDoJtRHNwe8sEE="
+      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1139489.a349d4b3ce42/nixexprs.tar.xz",
+      "hash": "sha256-/BtPGTioJrhfoKmAmXocXl74Wx/yhWGm0HCiJ/Fvmmk="
     },
     "rex": {
       "type": "Tarball",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
-      "hash": "sha256-wWlxwV5M4erEraQMDWEPqx6ZDqjuM3GWtJhIfIz06Gg="
+      "hash": "sha256-X7IhPP16agPB7DubLhxZU9xEAYADXlZYYg7GAXy1ZqY="
     },
     "steamos-manager": {
       "type": "GitRelease",
@@ -108,7 +108,7 @@
     "the-knife": {
       "type": "Tarball",
       "url": "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz",
-      "hash": "sha256-aFzxAa9NXk7efkWkgagEJym4z7UvcaqrXWmxMS0ZLSo="
+      "hash": "sha256-qi6+po21yd4nqTBbfTuymNBTZS8K2S6D1Xyn61gtvEc="
     }
   },
   "version": 7
