@@ -87,7 +87,7 @@
     "rex": {
       "type": "Tarball",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
-      "hash": "sha256-X7IhPP16agPB7DubLhxZU9xEAYADXlZYYg7GAXy1ZqY="
+      "hash": "sha256-MSyyncKKqs0Cup2TVWGSByKNQfAwkW7IWaURQy4IYhE="
     },
     "steamos-manager": {
       "type": "GitRelease",
@@ -108,7 +108,7 @@
     "the-knife": {
       "type": "Tarball",
       "url": "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz",
-      "hash": "sha256-qi6+po21yd4nqTBbfTuymNBTZS8K2S6D1Xyn61gtvEc="
+      "hash": "sha256-ZcYqW8SwdHuqdhLT2K6yveIbJdA82iS6NTkFopVUpMo="
     }
   },
   "version": 7
