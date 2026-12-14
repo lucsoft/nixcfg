@@ -37,7 +37,7 @@ let
 
   epic-games-launcher = pkgs.callPackage ./epic-games-launcher { };
 
-  ardia = pkgs.callPackage ./ardia { };
+  ardia = pkgs.callPackage ./ardia { ardiaPin = sources.ardia; };
 
   # Unstable, because it wants GTK 4.24 and libadwaita 1.10, newer than 26.05.
   markview = unstable.callPackage ./markview { src = sources.markview; };

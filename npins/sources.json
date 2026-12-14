@@ -1,5 +1,21 @@
 {
   "pins": {
+    "ardia": {
+      "type": "GitRelease",
+      "repository": {
+        "type": "GitHub",
+        "owner": "ardia-browser",
+        "repo": "ardia"
+      },
+      "pre_releases": false,
+      "version_upper_bound": null,
+      "release_prefix": null,
+      "submodules": false,
+      "version": "v0.2.51",
+      "revision": "f42079655d356d2503d4176a6888d15741e8fd8f",
+      "url": "https://api.github.com/repos/ardia-browser/ardia/tarball/refs/tags/v0.2.51",
+      "hash": "sha256-hDhE/Vz8uvtSXzRG4rAfd/pkQUECHrDgHs5z6hteBAM="
+    },
     "claude-desktop": {
       "type": "Git",
       "repository": {

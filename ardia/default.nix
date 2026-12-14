@@ -1,55 +1,46 @@
-{ appimageTools, fetchurl, makeWrapper, stdenv, autoPatchelfHook, cacert
-, python313 }:
+{ lib, ardiaPin, appimageTools, buildFHSEnv, fetchurl, makeWrapper, stdenv, cacert }:
 
-# Ardia ships Linux only as nightlies, with no Flatpak and nothing in
-# nixpkgs; the AppImage is the one format that carries its own libraries.
-# Its launcher runs Chromium's sandbox through user namespaces, which NixOS
-# allows, so it needs no setuid helper. A nightly is never "latest" on
-# GitHub, so the version below moves by hand.
+# Nothing in nixpkgs carries Ardia; the AppImage is the one Linux format
+# that brings its own libraries. Its launcher runs Chromium's sandbox
+# through user namespaces, which NixOS allows, so it needs no setuid helper.
+# The version is the stable release the `ardia` pin tracks, so
+# `npins update ardia` moves it; the AppImage hash below follows by hand
+# (the build fails with the right one).
 let
   pname = "ardia";
-  version = "0.2.47-nightly.9";
+  version = lib.removePrefix "v" ardiaPin.version;
 
   src = fetchurl {
     url = "https://github.com/ardia-browser/ardia/releases/download/v${version}/Ardia-${version}-linux-x64.AppImage";
-    hash = "sha256-Iav2Aq2RNQV6dtZq2ox0RxYt4WtPcKbMHwzbKPR9miw=";
+    hash = "sha256-X1tofp2+6f7aEAb7ce2RdPaDrrqdZNW7+P+rOrIUyds=";
   };
 
   contents = appimageTools.extract { inherit pname version src; };
 
   # The control CLI ships inside the AppImage; the app would otherwise
-  # install its own copy into ~/.local. Its launcher runs the Python next to
-  # it, but patchelf breaks that standalone Python ("undefined symbol"), so
-  # nixpkgs' 3.13 stands in, carrying the bundled packages. Python has no
-  # idea where NixOS keeps CA certificates, hence SSL_CERT_FILE.
+  # install its own copy into ~/.local. Since 0.2.51 it is native: `ardia`
+  # launches `ardia-core`, a Bun executable whose script rides inside the
+  # binary, and patchelf breaks that ("Bun is a fast JavaScript runtime"
+  # instead of the CLI). So the files stay as shipped and run in an FHS
+  # environment, where the stock loader exists. CA certificates are looked
+  # up where NixOS keeps none, hence SSL_CERT_FILE.
   cliTarball = "${contents}/lib/ardia/cli/ardia-cli-${version}-linux-x64.tar.gz";
 
-  cliPackages = stdenv.mkDerivation {
-    pname = "ardia-cli-packages";
+  cliFiles = stdenv.mkDerivation {
+    pname = "ardia-cli-files";
     inherit version;
     src = cliTarball;
-    nativeBuildInputs = [ autoPatchelfHook ];
-    passthru.pythonModule = python313;
-    installPhase = ''
-      mkdir -p $out/${python313.sitePackages}
-      cp -r python/lib/python3.13/site-packages/{ardia_cli,websockets} \
-        $out/${python313.sitePackages}
-    '';
+    dontFixup = true;
+    installPhase = "cp -r . $out";
   };
 
-  cli = stdenv.mkDerivation {
-    pname = "ardia-cli";
-    inherit version;
-    src = cliTarball;
-    nativeBuildInputs = [ autoPatchelfHook makeWrapper ];
-    buildInputs = [ stdenv.cc.cc.lib ];
-    installPhase = ''
-      install -Dm755 bin/ardia $out/lib/ardia-cli/bin/ardia
-      makeWrapper ${python313.buildEnv.override { extraLibs = [ cliPackages ]; }}/bin/python3 \
-        $out/lib/ardia-cli/python/bin/python3
-      makeWrapper $out/lib/ardia-cli/bin/ardia $out/bin/ardia \
-        --set-default SSL_CERT_FILE ${cacert}/etc/ssl/certs/ca-bundle.crt
-    '';
+  cli = buildFHSEnv {
+    name = "ardia";
+    targetPkgs = _: [ stdenv.cc.cc.lib ];
+    runScript = "${cliFiles}/bin/ardia";
+    extraBwrapArgs = [
+      "--setenv" "SSL_CERT_FILE" "${cacert}/etc/ssl/certs/ca-bundle.crt"
+    ];
   };
 in
 appimageTools.wrapType2 {

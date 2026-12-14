@@ -88,6 +88,14 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   moves. The `.deb` version and hash are literals inside `package.nix`, so
   that is also what updates the app. Drop the pin and take `claude-desktop`
   from nixpkgs once the PR lands.
+- **`ardia`** — the Ardia browser, which no channel carries. It tracks the
+  stable channel: a release pin with `pre_releases: false`, so the nightlies
+  (`-nightly.N` tags) are skipped. Nothing builds from the pinned source;
+  `ardia/default.nix` takes only its `version` and downloads that release's
+  AppImage. The AppImage hash is a literal there, so after
+  `npins update ardia` the build fails once with the new hash — paste it in.
+  Check the CLI tarball inside the AppImage still works too: it changed
+  from Python to a Bun executable in 0.2.51, and patchelf breaks those.
 
 `nix.nixPath` in `configuration.nix` aims `<nixpkgs>` at the same pin, because
 that path is what standalone Home Manager builds against.
