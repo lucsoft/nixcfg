@@ -83,27 +83,27 @@
       "version_upper_bound": null,
       "release_prefix": null,
       "submodules": false,
-      "version": "v2.1.0-beta.6",
-      "revision": "a1f871b0af3edfb45c3f525d7a73aabf6fef6280",
-      "url": "https://api.github.com/repos/V8V88V8V88/MarkView/tarball/refs/tags/v2.1.0-beta.6",
-      "hash": "sha256-e21n24jjXe2KNI/K8jLCX+aJy4sYGZ8AAucVjUWYOfI="
+      "version": "v2.2.0",
+      "revision": "e70afb14fe814432be5e53b51c71cec4ab1aea4b",
+      "url": "https://api.github.com/repos/V8V88V8V88/MarkView/tarball/refs/tags/v2.2.0",
+      "hash": "sha256-wIk7UeiAMQgBts6q6rhpkWkUZcM+XQ9ubXzmuJ9lSjM="
     },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.05",
-      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15885.d80303f81960/nixexprs.tar.xz",
-      "hash": "sha256-II7rloIL0khsQcH7Sym6bA0BwzdWmdboUrTLPbq8pxM="
+      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15995.30b364446a7a/nixexprs.tar.xz",
+      "hash": "sha256-Gv9NjpST8mwsa52S0feJQW3beObVV/juYfvHy63J7t8="
     },
     "nixpkgs-unstable": {
       "type": "Channel",
       "name": "nixos-unstable",
-      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1139489.a349d4b3ce42/nixexprs.tar.xz",
-      "hash": "sha256-/BtPGTioJrhfoKmAmXocXl74Wx/yhWGm0HCiJ/Fvmmk="
+      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1142255.39b5f66b5e5b/nixexprs.tar.xz",
+      "hash": "sha256-zsKOzohNknKI3FfrbWAdSFvq2di/VyGUHtca4IMzQO8="
     },
     "rex": {
       "type": "Tarball",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
-      "hash": "sha256-MSyyncKKqs0Cup2TVWGSByKNQfAwkW7IWaURQy4IYhE="
+      "hash": "sha256-n2DgHKRAXMZrv/9Alkr9KJEZ20bt1QMLQyi6uQYPfJE="
     },
     "steamos-manager": {
       "type": "GitRelease",
@@ -124,7 +124,7 @@
     "the-knife": {
       "type": "Tarball",
       "url": "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz",
-      "hash": "sha256-ZcYqW8SwdHuqdhLT2K6yveIbJdA82iS6NTkFopVUpMo="
+      "hash": "sha256-NflJInFnuTrpwtHxhTjFOw9cfHKn7Ywuk1nv2wCcZUE="
     }
   },
   "version": 7
