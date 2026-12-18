@@ -82,7 +82,7 @@ stdenv.mkDerivation {
       (lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" plugins))
   ];
 
-  env.NIX_LDFLAGS = "-rpath ${mutter}/lib/mutter-18";
+  env.NIX_LDFLAGS = "-rpath ${mutter}/lib/mutter-51";
 
   meta = {
     description = "WpeBg.Player and WpeBg.Effect, the video wallpaper's native half";

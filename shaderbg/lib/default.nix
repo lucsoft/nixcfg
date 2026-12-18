@@ -44,11 +44,11 @@ stdenv.mkDerivation {
     gobject-introspection
   ];
 
-  # mutter, and then what libmutter-18.pc lists under Requires:, directly or
-  # through mutter-clutter-18. pkg-config walks that chain to produce the
+  # mutter, and then what libmutter-51.pc lists under Requires:, directly or
+  # through mutter-clutter-51. pkg-config walks that chain to produce the
   # cflags, so a missing one fails configure even though most of it is never
   # used by name here. pango and harfbuzz are not in that chain but in
-  # Clutter-18.gir's, which g-ir-scanner reads to resolve ClutterEffect.
+  # Clutter-51.gir's, which g-ir-scanner reads to resolve ClutterEffect.
   buildInputs = [
     mutter
     atk
@@ -67,11 +67,11 @@ stdenv.mkDerivation {
     libxi
   ];
 
-  # mutter keeps clutter and cogl in a private lib/mutter-18, which the .pc
+  # mutter keeps clutter and cogl in a private lib/mutter-51, which the .pc
   # files do not put on the link path. Inside gnome-shell both are already
   # loaded, but with the rpath the typelib is also loadable on its own, which
   # is what makes `gjs -c "imports.gi.ShaderBg"` a usable check.
-  env.NIX_LDFLAGS = "-rpath ${mutter}/lib/mutter-18";
+  env.NIX_LDFLAGS = "-rpath ${mutter}/lib/mutter-51";
 
   meta = {
     description = "ShaderBg.Effect, the ClutterEffect that draws the shader";

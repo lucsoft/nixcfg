@@ -10,11 +10,11 @@ project('shaderbg', 'c',
 
 api_version = '1.0'
 
-# meson.build names libmutter-18 literally, which is the ABI mutter 50 ships.
+# meson.build names libmutter-51 literally, which is the ABI mutter 51 ships.
 # A mutter bump moves that number, and this fails to configure rather than
 # building something the Shell would refuse to load.
-mutter_api_version = '18'
-mutter_req = '>= 50.0'
+mutter_api_version = '51'
+mutter_req = '>= 51.0'
 
 glib_dep     = dependency('glib-2.0', version: '>= 2.66')
 gobject_dep  = dependency('gobject-2.0', version: '>= 2.66')

@@ -19,7 +19,7 @@ wpebg_lib = shared_library(
   install_dir: get_option('libdir'),
 )
 
-# Clutter-18.gir and Cogl-18.gir live in mutter's own private directory, not
+# Clutter-51.gir and Cogl-51.gir live in mutter's own private directory, not
 # on the default search path, so the scanner is pointed at it — see
 # shaderbg/lib for what happens without it.
 mutter_girdir = libmutter_dep.get_variable(pkgconfig: 'girdir')

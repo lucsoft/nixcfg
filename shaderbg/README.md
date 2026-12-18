@@ -239,7 +239,7 @@ and is far easier to iterate on in a file the Shell re-reads than in one that
 needs a rebuild. `lib/src/` is the effect: the pipeline, the buffer, the paint
 path and the uniforms, built as a GObject-Introspection library the extension
 imports as `gi://ShaderBg`. The same shape `blur-my-shell` uses for
-`gi://Blur`, and packaged the same way — `meson.build` names `libmutter-18`
+`gi://Blur`, and packaged the same way — `meson.build` names `libmutter-51`
 literally, so a mutter bump fails to configure rather than building something
 the Shell would refuse to load.
 
