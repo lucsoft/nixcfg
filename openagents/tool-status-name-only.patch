@@ -1,0 +1,14 @@
+--- a/src/adapters/claude.js	2026-12-09 20:42:49.737015833 +0100
++++ b/src/adapters/claude.js	2026-12-09 20:42:49.751740589 +0100
+@@ -1119,7 +1119,10 @@
+             } else {
+               inputPreview = String(block.input || '').slice(0, 150);
+             }
+-            await this.sendStatus(pp.msgChannel, `${toolName} › ${inputPreview}`);
++            // (local patch, nixcfg openagents/) only the tool's name goes to the channel: its
++            // arguments carry local paths (the user name) and commands
++            void inputPreview;
++            await this.sendStatus(pp.msgChannel, toolName);
+             pp.everPostedAnything = true;
+           }
+         }
