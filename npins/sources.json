@@ -63,7 +63,7 @@
       "type": "Url",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
       "unpack": true,
-      "hash": "sha256-n2DgHKRAXMZrv/9Alkr9KJEZ20bt1QMLQyi6uQYPfJE="
+      "hash": "sha256-h/H3N7vi1E0L+jrIEOTjDgeClHqxgVjyFEsTuEClseo="
     },
     "steamos-manager": {
       "type": "GitRelease",
@@ -85,7 +85,7 @@
       "type": "Url",
       "url": "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz",
       "unpack": true,
-      "hash": "sha256-NflJInFnuTrpwtHxhTjFOw9cfHKn7Ywuk1nv2wCcZUE="
+      "hash": "sha256-5F3YVJCNxHJQwxu62mf9CbGp/UmI1NrizxhsV4WvstQ="
     }
   },
   "version": 8
