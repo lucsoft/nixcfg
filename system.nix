@@ -1,4 +1,4 @@
-# Entry point for the system configuration (NixOS 26.05+).
+# Entry point for the system configuration (NixOS 26.11+).
 #
 # nixpkgs is pinned by npins (see npins/sources.json), so rebuilds are
 # reproducible and cannot drift when the channel moves underneath you. It

@@ -1,7 +1,7 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, ... }@args:
 
 let
-  sources = import ./npins;
+  sources = args.npinsSources or (import ./npins);
 
   # Same config as the main pkgs: bottles' FHS env pulls in lsfg-vk, which is
   # unfree, and a bare import would not see nixpkgs.config below. The platform
@@ -11,6 +11,15 @@ let
     inherit (pkgs) config;
     inherit (pkgs.stdenv.hostPlatform) system;
   };
+
+  # Starts a command in the `mullvad` group, so its traffic goes out through
+  # NetBird's Mullvad exit node (the rules live in configuration.nix).
+  # xdg-desktop-portal can't identify a process in another group (the kernel
+  # denies it /proc/<pid>/root on the gid mismatch), so GUI apps under it
+  # lose portal settings such as dark mode.
+  mullvad = pkgs.writeShellScriptBin "mullvad" ''
+    exec /run/wrappers/bin/sg mullvad -c "exec $(printf '%q ' "$@")"
+  '';
 
   npins-ui = pkgs.callPackage ./npins-ui { };
 
@@ -25,42 +34,18 @@ let
   # Wallpaper Engine video wallpapers, decoded in the Shell; `gi://WpeBg`.
   wpebg = pkgs.callPackage ./wpebg { };
 
-  helium = pkgs.callPackage "${sources.helium}/helium.nix" { };
-
-  # No channel carries this. The open nixpkgs PR is one self-contained file,
-  # so the pin is that branch and callPackage reaches into it — building the
-  # package against the nixpkgs above, not the master the fork sits on. The
-  # pin is frozen because that branch rebases onto master, and every rebase
-  # would otherwise read as a pending update. Both go once the PR lands.
-  claude-desktop = pkgs.callPackage
-    "${sources.claude-desktop}/pkgs/by-name/cl/claude-desktop/package.nix" { };
-
   epic-games-launcher = pkgs.callPackage ./epic-games-launcher { };
 
   ardia = pkgs.callPackage ./ardia { ardiaPin = sources.ardia; };
 
-  # Unstable, because it wants GTK 4.24 and libadwaita 1.10, newer than 26.05.
-  markview = unstable.callPackage ./markview { src = sources.markview; };
-
-  the-knife = pkgs.callPackage ./knife { };
+  the-knife = pkgs.callPackage ./knife { src = sources.the-knife; };
   # AMD Radeon Developer Tool Suite: RGP for the .rgp captures of ~/xcl-nix/tools/frame-trace.sh
   rdts = pkgs.callPackage ./rdts { };
   topf = pkgs.callPackage ./topf { };
   talosctl = pkgs.callPackage ./talosctl { };
+  # OpenAgents launcher + MCP server, instead of its curl | bash installer
+  openagents = pkgs.callPackage ./openagents { endpoint = "https://agents.xcl.st"; };
 
-  # T3 Code calls its window com.t3tools.T3Code, while the package's
-  # launcher expects "t3code", so GNOME showed the open window as a second,
-  # unrelated app. Stable is stuck at 0.0.24, hence unstable.
-  t3code = pkgs.symlinkJoin {
-    inherit (unstable.t3code) name;
-    paths = [ unstable.t3code ];
-    postBuild = ''
-      rm $out/share/applications/t3code.desktop
-      sed 's/^StartupWMClass=.*/StartupWMClass=com.t3tools.T3Code/' \
-        ${unstable.t3code}/share/applications/t3code.desktop \
-        > $out/share/applications/t3code.desktop
-    '';
-  };
 
   # The package's wrapper puts alsa-lib on LD_LIBRARY_PATH for voice input,
   # and every process Claude Code starts inherits it: Wine's sdl2-compat then
@@ -72,6 +57,29 @@ let
       sed -i '/LD_LIBRARY_PATH/d' $out/bin/claude
     '';
   });
+
+  # Prebuilt, and its flake is the whole packaging, so this one is imported
+  # rather than callPackage'd. rex/default.nix says why.
+  rex = import ./rex {
+    inherit (sources) nixpkgs;
+    src = sources.rex;
+  };
+
+  # nixpkgs already puts fd and ripgrep on pi's PATH; python joins them,
+  # because pi reaches for an interpreter often enough that it went hunting
+  # for one through /nix/store instead of running it from nixpkgs.
+  pi-coding-agent = pkgs.symlinkJoin {
+    inherit (unstable.pi-coding-agent) name;
+    paths = [ unstable.pi-coding-agent ];
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    # The package's own wrapper is bin/pi and keeps the program beside it as
+    # bin/.pi-wrapped, which is the name wrapProgram would want here too.
+    postBuild = ''
+      rm $out/bin/pi
+      makeWrapper ${unstable.pi-coding-agent}/bin/pi $out/bin/pi \
+        --prefix PATH : ${lib.makeBinPath [ pkgs.python3 ]}
+    '';
+  };
 
   widevineHint = builtins.toJSON {
     Path = "${pkgs.widevine-cdm}/share/google/chrome/WidevineCdm";
@@ -148,6 +156,8 @@ let
 in
 
 {
+  imports = [ rex.homeManagerModules.default ];
+
   home.username = "lucsoft";
   home.homeDirectory = "/home/lucsoft";
 
@@ -159,18 +169,18 @@ in
   nixpkgs.config.allowUnfree = true;
 
   home.packages = with pkgs; [
+    mullvad
+
     # Apps
     vscode
     rdts
     discord
     signal-desktop
-    gnome-secrets
-    helium
+    unstable.gnome-secrets   # 26.11 ships pykcs11 1.5.18, which fails on Python 3.14
     ardia
-    claude-desktop
     the-knife
-    t3code
-    markview
+    unstable.whisp   # 26.11 ships 1.6.1, older
+    fractal
     epic-games-launcher
     resources
     gnome-boxes
@@ -183,9 +193,10 @@ in
       bottles-unwrapped = unstable.bottles-unwrapped.overrideAttrs (old: {
         patches = old.patches ++ [ ./bottles/lutris-import.patch ];
       });
-      # extract needs innoextract for GOG setups; winetricks covers the
+      # extract needs innoextract for GOG setups, unshield + p7zip for
+      # InstallShield cabs on disc images; winetricks covers the
       # verbs Bottles has no dependency for.
-      extraPkgs = pkgs: [ pkgs.innoextract pkgs.winetricks ];
+      extraPkgs = pkgs: [ pkgs.innoextract pkgs.unshield pkgs.p7zip pkgs.winetricks ];
     })
 
     (lutris.override {
@@ -195,6 +206,7 @@ in
         gamemode
 
         vulkan-tools
+        unshield p7zip # InstallShield cabs on disc images (gta4.yaml)
       ];
 
       extraLibraries = pkgs: with pkgs; [ gamemode ];
@@ -218,6 +230,7 @@ in
     age
     claude-code   # from unstable: stable falls far behind upstream
     unstable.codex   # same reason as claude-code
+    openagents   # agn; peers with agents.xcl.st, see openagents/default.nix
     pi-coding-agent
     mprisence
 
@@ -247,7 +260,7 @@ in
 
       { package = pkgs.gnomeExtensions.user-stylesheet-font; }
 
-      # Unstable, because 26.05's extension snapshot predates it.
+      # Unstable: 26.11 does not carry this extension.
       { package = unstable.gnomeExtensions.now-playing-card; }
     ];
   };
@@ -265,6 +278,16 @@ in
 
   # The stylesheet the extension above reads.
   xdg.configFile."gnome-shell/gnome-shell.css".source = ./gnome-shell.css;
+
+  # NetBird's tray at login; the daemon is services.netbird in
+  # configuration.nix, and the AppIndicator extension above is what puts the
+  # icon in the top bar. The entry runs `netbird-ui` off PATH, which the
+  # system module provides.
+  xdg.autostart = {
+    enable = true;
+    entries = [ "${pkgs.netbird-ui}/share/applications/netbird.desktop" ];
+  };
+
 
   # The OpenRouter key stays in the GNOME keyring, not in this public repo;
   # pi asks for it on every request. Store it once with
@@ -304,6 +327,42 @@ in
   };
 
 
+  # XCL: weekly trim of caches and scratch older than 5 days.
+  # Keeps game copies, git worktrees, frame traces and built exes.
+  systemd.user.services.xcl-cache-trim = {
+    Unit.Description = "Trim XCL shader cache, shader dumps, old test prefixes and build intermediates";
+    Service = {
+      Type = "oneshot";
+      Nice = 19;
+      IOSchedulingClass = "idle";
+      ExecStart = toString (pkgs.writeShellScript "xcl-cache-trim" ''
+        x=${config.home.homeDirectory}/.local/share/xcl/prefix/drive_c/users/${config.home.username}/AppData/Local/XCL
+        [ -d "$x/dxil/translated" ] && find "$x/dxil/translated" -type f -mtime +5 -delete
+        for l in "$x"/*/logs; do [ -d "$l" ] && find "$l" -type f -mtime +5 -delete; done
+        q=/tmp/xclq
+        [ -d "$q" ] || exit 0
+        find "$q" -mindepth 1 -maxdepth 1 -type d -mtime +5 -iname '*prefix*' -exec rm -rf {} +
+        find "$q" -mindepth 2 -maxdepth 4 -type d -path '*release*' \
+          \( -name deps -o -name build -o -name incremental -o -name .fingerprint \) -print0 2>/dev/null |
+        while IFS= read -r -d "" p; do
+          top=$q/$(echo "''${p#$q/}" | cut -d/ -f1)
+          [ -n "$(find "$top" -maxdepth 0 -mtime +5)" ] && rm -rf "$p"
+        done
+        exit 0
+      '');
+    };
+  };
+
+  systemd.user.timers.xcl-cache-trim = {
+    Unit.Description = "Weekly XCL cache trim";
+    Timer = {
+      OnCalendar = "weekly";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+
   home.activation.syncXdgMirror =
     lib.hm.dag.entryAfter [ "linkGeneration" ] "run ${xdg-mirror}";
 
@@ -314,6 +373,28 @@ in
     [web_player.soundcloud]
     status_display_type = "details"
   '';
+
+  # The OpenAgents daemon: keeps this device online in the agents.xcl.st
+  # workspace and runs the agents added for it there. Upstream's `agn autostart`
+  # would write the same unit by hand, pointing at whatever store path ran it.
+  # Linger (configuration.nix) starts it at boot. The pairing it needs is
+  # state, not config: `agn device connect <code>` once, ~/.openagents/node.json.
+  systemd.user.services.openagents = {
+    Unit = {
+      Description = "OpenAgents daemon (agents.xcl.st)";
+      ConditionPathExists = "%h/.openagents/node.json";
+    };
+    Service = {
+      ExecStart = "${openagents}/bin/agn up --foreground";
+      Restart = "on-failure";
+      RestartSec = 10;
+      # The agents it starts (claude, codex, pi, ...) come from PATH.
+      Environment = [
+        "PATH=${config.home.profileDirectory}/bin:/etc/profiles/per-user/${config.home.username}/bin:/run/current-system/sw/bin"
+      ];
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
 
   systemd.user.services.mprisence = {
     Unit = {
@@ -337,29 +418,46 @@ in
   };
 
   # The native messaging host, pointing the browsers at the binary to speak
-  # to. It goes in each profile directory — Helium's application ID, Ardia's
-  # name — not the `chromium` that `mprisence web install` assumes; that
-  # command would also bake in the store path of whichever mprisence ran it,
-  # so it would go stale at the next update. Declared here it is rewritten on
+  # to. It goes in each profile directory — Ardia's name — not the
+  # `chromium` that `mprisence web install` assumes; that command would also
+  # bake in the store path of whichever mprisence ran it, so it would go
+  # stale at the next update. Declared here it is rewritten on
   # every switch. The second origin is the extension's unlisted build,
   # carried along because upstream ships both IDs.
-  home.file.".config/net.imput.helium/NativeMessagingHosts/mprisence.web.bridge.json".text =
-    mprisenceHost;
   home.file.".config/ardia/NativeMessagingHosts/mprisence.web.bridge.json".text =
     mprisenceHost;
 
-  # Widevine, which the DRM-protected tracks on SoundCloud ask for. Helium
+  # Widevine, which the DRM-protected tracks on SoundCloud ask for. Ardia
   # ships the CDM as a component instead of bundling it, so dropping the
   # library beside the binary registers nothing — tried, measured. What the
   # browser does read at startup is the hint file its component updater would
   # have written, naming the directory the CDM sits in. That updater never
   # runs here, so the file is ours to write.
-  # Ardia is built on Helium's patches and reads the same hint.
-  home.file.".config/net.imput.helium/WidevineCdm/latest-component-updated-widevine-cdm".text =
-    widevineHint;
   home.file.".config/ardia/WidevineCdm/latest-component-updated-widevine-cdm".text =
     widevineHint;
 
+  # The multiplexer. Its server is a user service, not the system-wide one
+  # the NixOS module runs under a `rex` account, so every session belongs to
+  # this account and sees its environment. `users.users.lucsoft.linger` in
+  # configuration.nix is what starts it at boot rather than at login.
+  programs.rex.enable = true;
+  services.rex.enable = true;
+
+  # Reachable from the tailnet as https://rex.<tailnet>.ts.net. Rex runs the
+  # Tailscale node inside the server, so the machine needs neither the daemon
+  # nor the app. Enrolling it is a sign-in link that `rex server status`
+  # prints once; no auth key, because the only place to keep one out of this
+  # public repo and out of the store would be a secrets tool we don't have.
+  # Only the account that enrolls the node may connect.
+  services.rex.tailscale.enable = true;
+
+  # The module puts Rex's ssh guard in ~/.ssh/config, and home-manager only
+  # writes that file when this is on. Without the guard, ssh out of a Rex
+  # terminal hands TERM=xterm-rex to hosts that have never heard of it.
+  programs.ssh.enable = true;
+  # …and nothing else: home-manager would otherwise write a `Host *` block
+  # of its own defaults, which it has announced it will drop anyway.
+  programs.ssh.enableDefaultConfig = false;
 
   programs.git = {
     enable = true;
@@ -369,6 +467,9 @@ in
       init.defaultBranch = "main";
       pull.rebase = true;
       push.autoSetupRemote = true;   # `git push` on a new branch just works
+      # HTTPS tokens (e.g. git.xcl.st) live in the GNOME keyring: asked
+      # once, then remembered. gitFull ships the helper, plain git does not.
+      credential.helper = "${pkgs.gitFull}/bin/git-credential-libsecret";
     };
   };
 

@@ -1,6 +1,6 @@
 # nixcfg
 
-Personal Nix configuration for my NixOS machine. NixOS 26.05, channel-free,
+Personal Nix configuration for my NixOS machine. NixOS 26.11, channel-free,
 no flakes — nixpkgs and Home Manager are pinned by [npins](https://github.com/andir/npins)
 in `npins/sources.json`.
 
@@ -35,9 +35,11 @@ repo configures graphics — there is no proprietary driver to pull in.
 | `rounded-blur/` | packaging for the `gi://Blur` library blur-my-shell wants |
 | `steamos-manager/` | packaging for Valve's power daemon, plus this board's device file |
 | `gamescope/` | one patch: let the window set both Xwayland modes, not Steam |
+| `rex/` | the Rex multiplexer — calls its flake's outputs without flakes |
+| `openagents/` | the OpenAgents launcher (`agn`) from npm, pointed at agents.xcl.st, plus `openagents-mcp` for Knife |
 | `gnome-shell.css` | the dash outline, loaded over the stock Shell theme |
 | `home.nix` | Home Manager — my packages, dotfiles and user settings |
-| `npins/sources.json` | the pins: nixpkgs, nixpkgs-unstable, home-manager, helium, gnome-rounded-blur, steamos-manager, claude-desktop |
+| `npins/sources.json` | the pins: nixpkgs, nixpkgs-unstable, home-manager, gnome-rounded-blur, steamos-manager, rex |
 
 `npins/default.nix` is generated — never edit it by hand.
 

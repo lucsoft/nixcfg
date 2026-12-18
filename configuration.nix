@@ -138,12 +138,33 @@ in
     # the manual GPU clock, does not exist without it
     "amdgpu.ppfeaturemask=0xfff7ffff"
   ];
+  # Wine 11 waits on events and semaphores through /dev/ntsync when it exists,
+  # instead of a round trip to wineserver each time. Nothing loads the module on
+  # its own, so without this every Wine/Proton title takes the slow path.
+  boot.kernelModules = [ "ntsync" ];
 
   zramSwap = {
     enable = true;
     algorithm = "zstd";
     memoryPercent = 50;
     priority = 100;
+  };
+
+  # Backstop behind zram: a retail game under XCL commits ~28 GB while its world loads.
+  swapDevices = [ { device = "/var/lib/swapfile"; size = 16 * 1024; } ];
+
+  # With zram and the swapfile the kernel always finds something to swap, so
+  # its own OOM killer never fires and the desktop just crawls; systemd-oomd
+  # watches no slice here. earlyoom kills one process before RAM and swap run
+  # out, Windows programs under Wine first (names are 15-char comm values).
+  services.earlyoom = {
+    enable = true;
+    freeMemThreshold = 5;
+    freeSwapThreshold = 10;
+    extraArgs = [
+      "--prefer" "([.]exe|^wine.*|^xcl.*|^game_.*)$"
+      "--avoid" "^([.]?gnome-shell.*|[.]?gnome-session.*|Xwayland|gdm.*|systemd.*|dbus.*|[.]claude-wrapped|electron|t3-resource-mon|sshd)$"
+    ];
   };
 
   # sys calls i stole somewhere for gaming performance stuff
@@ -160,21 +181,88 @@ in
     "vm.watermark_boost_factor" = 0;
 
     "vm.max_map_count" = 2147483642;
+
+    # perf stat -a and uncore PMUs (amd_iommu_0, for GPU DMA into system RAM) for the user:
+    # ~/xcl-nix/tools/frame-trace.sh counts them; at 2 it silently gets none.
+    "kernel.perf_event_paranoid" = -1;
   };
 
   networking.hostName = "nixos";
   networking.networkmanager.enable = true;
+
+  # GTA IV LAN via XLiveLessNess (lutris-configs/gta4.yaml): 39000 = shared
+  # lobby broadcast port, 39001+ = one port per running game instance.
+  networking.firewall.allowedUDPPortRanges = [ { from = 39000; to = 39010; } ];
+
+  networking.firewall.allowedTCPPorts = [ 3773 ];
 
   # The machine itself on the tailnet, beside the node Rex runs for its own
   # server. Enrolled by hand with `tailscale up` — an auth key would have
   # nowhere to live outside this public repo. The operator flag lets the
   # user run `tailscale` without root.
   services.tailscale = {
-    enable = true;
+    enable = false;
     openFirewall = true;
     extraSetFlags = [ "--operator=lucsoft" ];
   };
   networking.firewall.trustedInterfaces = [ "tailscale0" ];
+
+  # NetBird, the self-hosted successor to the tailnet above; the management
+  # server runs in the cluster. Enrolled by hand with
+  # `netbird up --management-url <server>` (or the tray's settings), which
+  # the daemon remembers; the server's hostname stays out of this public
+  # repo. "client" loosens reverse path filtering so an exit node can carry
+  # the default route.
+  services.netbird = {
+    enable = true;
+    useRoutingFeatures = "client";
+  };
+
+  # Opt-in exit node: the Mullvad exit node stays selected in NetBird, but
+  # only sockets owned by the `mullvad` group (home.nix: `mullvad <cmd>`)
+  # use it; everything else goes out directly. NetBird's rule 110 sends all
+  # traffic to its table 7120, so three rules around it change that:
+  #   107  NetBird's specific routes (domain networks like XCL) still apply
+  #   108  anything not marked 0x6d76 takes the main table, i.e. direct
+  #   111  marked traffic without an exit-node route is dropped, never direct
+  # 0x1bd00 is NetBird's mark for its own WireGuard packets.
+  users.groups.mullvad = { };
+  networking.firewall.extraCommands = let ip = "${pkgs.iproute2}/bin/ip"; in ''
+    for f in -4 -6; do
+      for prio in 107 108 111; do ${ip} $f rule del priority $prio 2>/dev/null || true; done
+      ${ip} $f rule add priority 107 not fwmark 0x1bd00 lookup 7120 suppress_prefixlength 0
+      ${ip} $f rule add priority 108 not fwmark 0x6d76 lookup main
+      ${ip} $f rule add priority 111 fwmark 0x6d76 unreachable
+    done
+    for ipt in iptables ip6tables; do
+      # Only unmarked packets: WireGuard's encrypted packets still belong to
+      # the sending socket, and re-marking them loops them into the tunnel.
+      $ipt -t mangle -D OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76 2>/dev/null || true
+      $ipt -t mangle -A OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76
+      # The source address was picked before the mark rerouted the packet,
+      # so it is still the LAN's; rewrite it to NetBird's.
+      $ipt -t nat -D POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE 2>/dev/null || true
+      $ipt -t nat -A POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE
+    done
+    # NetBird's resolver would forward the group's DNS directly; send it to
+    # Mullvad's public DNS through the tunnel instead.
+    for proto in udp tcp; do
+      iptables -t nat -D OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2 2>/dev/null || true
+      iptables -t nat -A OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2
+    done
+  '';
+  networking.firewall.extraStopCommands = let ip = "${pkgs.iproute2}/bin/ip"; in ''
+    for f in -4 -6; do
+      for prio in 107 108 111; do ${ip} $f rule del priority $prio 2>/dev/null || true; done
+    done
+    for ipt in iptables ip6tables; do
+      $ipt -t mangle -D OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76 2>/dev/null || true
+      $ipt -t nat -D POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE 2>/dev/null || true
+    done
+    for proto in udp tcp; do
+      iptables -t nat -D OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2 2>/dev/null || true
+    done
+  '';
 
   # Keys only — there is no password worth brute-forcing a public port with.
   services.openssh = {
@@ -214,10 +302,23 @@ in
   # dmabuf device -- which is why Gaming Mode ran there too. This tag is
   # mutter's own override for it. Matched on the PCI id, because the card
   # number is whatever the kernel probed first.
+  # (experiment, XCL) the desktop on the iGPU (0x164e) while the monitor hangs
+  # off the board, so an amdgpu mode1 reset of the 7800 XT does not take the
+  # session with it. Back to 0x747e when the cable goes back to the card.
   services.udev.extraRules = ''
     SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", \
-      ATTRS{vendor}=="0x1002", ATTRS{device}=="0x747e", \
+      ATTRS{vendor}=="0x1002", ATTRS{device}=="0x164e", \
       TAG+="mutter-device-preferred-primary"
+
+    # With no display on it the idle 7800 XT drops into runtime suspend, and
+    # once its SMU never answered the resume: dead until a power cycle.
+    SUBSYSTEM=="pci", ATTR{vendor}=="0x1002", ATTR{device}=="0x747e", \
+      ATTR{power/control}="on"
+    # The card's HDMI audio function and its two PCIe switch ports too: on
+    # 2026-11-24 the card fell off the bus right after 03:00.1 failed to wake
+    # from D3hot.
+    SUBSYSTEM=="pci", ATTR{vendor}=="0x1002", \
+      ATTR{device}=="0xab30|0x1478|0x1479", ATTR{power/control}="on"
   '';
 
   # Seat-user access to ESP32 serial ports (Espressif USB-JTAG, WCH CH343)
@@ -234,7 +335,7 @@ in
   services.xserver.xkb.variant = "mac";
   console.keyMap = "mac-de-latin1";
 
-  # GNOME Web. Helium is the browser here — see xdg.mimeApps in home.nix.
+  # GNOME Web. Ardia is the browser here — see xdg.mimeApps in home.nix.
   environment.gnome.excludePackages = [ pkgs.epiphany ];
 
   fonts.packages = [ pkgs.twitter-color-emoji ];
@@ -272,8 +373,12 @@ in
   users.users."lucsoft" = {
     isNormalUser = true;
     description = "lucsoft";
+    # The Rex server is a user service, and without lingering the user
+    # manager only starts at login and stops at logout, which would end
+    # every session. With it, systemd starts the manager at boot.
+    linger = true;
     # input/uinput for Sunshine
-    extraGroups = [ "networkmanager" "wheel" "input" "uinput" "libvirtd" ];
+    extraGroups = [ "networkmanager" "wheel" "input" "uinput" "libvirtd" "mullvad" ];
     openssh.authorizedKeys.keys = [
       # ~/.ssh/id_ed25519.pub on this machine
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDQjtXFsbUxTkLB2H7sE+F6J2ZYbOmQORkk0Za0Gf7Uk mail@lucsoft.de"
@@ -290,7 +395,6 @@ in
 
   programs.gamemode.enable = true;
   programs.gamescope.enable = true;
-
   # KVM for GNOME Boxes. The module puts qemu on PATH and links its OVMF
   # descriptors where libvirt looks, which is what makes UEFI guests work.
   virtualisation.libvirtd = {
@@ -363,11 +467,32 @@ in
     };
   };
 
+  # A full amdgpu reset of the RX 7800 XT alone (the desktop runs on the iGPU). After an XCL GPU
+  # hang the ring reset sometimes leaves a wave running: the card stays 100 % busy with no
+  # process until suspend/resume. ~/xcl-nix/tools/gpu-queue.sh starts this when it sees that.
+  systemd.services.amdgpu-recover = {
+    description = "Reset the RX 7800 XT (amdgpu_gpu_recover)";
+    serviceConfig.Type = "oneshot";
+    script = ''
+      pci=0000:03:00.0
+      for d in /sys/kernel/debug/dri/*/; do
+        if grep -q "dev=$pci" "$d/name" 2>/dev/null; then
+          echo "resetting $pci ($d)"
+          cat "$d/amdgpu_gpu_recover"
+          exit 0
+        fi
+      done
+      echo "no debugfs dri node for $pci" >&2
+      exit 1
+    '';
+  };
+
   # Sunshine's prep-cmd runs as whoever is logged in, and debugfs is root's
   security.polkit.extraConfig = ''
     polkit.addRule(function (action, subject) {
       if (action.id == "org.freedesktop.systemd1.manage-units"
-          && action.lookup("unit") == "ghost-monitor.service"
+          && (action.lookup("unit") == "ghost-monitor.service"
+              || action.lookup("unit") == "amdgpu-recover.service")
           && subject.isInGroup("wheel"))
         return polkit.Result.YES;
     });

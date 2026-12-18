@@ -49,45 +49,37 @@ Examples:
 
 No channels, no flakes. Multiple pins live in `npins/sources.json`:
 
-- **`nixpkgs`** — `nixos-26.05`, pinned against `releases.nixos.org` rather
+- **`nixpkgs`** — `nixos-26.11`, pinned against `releases.nixos.org` rather
   than GitHub, so it is the Hydra-tested channel release and the tarball
   carries `.git-revision` / `.version-suffix`. That is why `system.nix` does
   not set `system.nixos.revision` by hand.
-- **`home-manager`** — `release-26.05`. `programs.home-manager.path` in
+- **`home-manager`** — `release-26.11`. `programs.home-manager.path` in
   `home.nix` bakes the pin into the installed CLI, so `home-manager switch`
   uses it instead of a `nix-channel` copy.
 - **`nixpkgs-unstable`** — Bottles only; the comment in `home.nix` says why
   and when it can go.
-- **`helium`** — `oxcl/nix-flake-helium-browser`, a third party's packaging of
-  the Helium browser, which no channel carries. It is a flake, but nothing
-  here treats it as one: `home.nix` calls its `helium.nix` through
-  `callPackage`, which is all its `flake.nix` does too, so the package builds
-  against the nixpkgs pinned above rather than the unstable its `flake.lock`
-  names. Pinned to `main`, because the repo cuts no releases. The browser
-  version is a literal inside `helium.nix`, so `npins update helium` is also
-  what updates the browser.
 - **`gnome-rounded-blur`** — the `gi://Blur` library blur-my-shell imports to
   round the corners of its blur; no channel carries it. Pinned to the release
-  tag. `rounded-blur/default.nix` builds it against the pinned mutter, and
-  `meson.build` names `libmutter-18` literally — that is mutter 50's ABI, so
-  a mutter bump fails to configure here until upstream moves the number.
+  tag. `rounded-blur/default.nix` builds it against the pinned mutter. Upstream
+  reads the API number from whichever `libmutter-*.pc` exists (18 up to mutter
+  50, 51 from mutter 51), so only the rpath in `default.nix` names it.
 - **`steamos-manager`** — Valve's own, from `gitlab.steamos.cloud`, and no
   channel carries it. It is the D-Bus API the Steam client probes to decide
   which power settings its Deck UI may show, which is the only way to get a
   TDP or GPU clock control there. Pinned to the release tag.
   `steamos-manager/default.nix` builds it; `steamos-manager/device.toml`
   describes this board, because upstream's own device table is handhelds only.
-- **`claude-desktop`** — `minegameYTB/nixpkgs`, the branch behind the open
-  nixpkgs PR #537215, which is the only packaging of Anthropic's official
-  Linux build that handles Cowork. Nothing imports that fork as a nixpkgs;
-  `home.nix` just `callPackage`s the one file the PR adds,
-  `pkgs/by-name/cl/claude-desktop/package.nix`, so the app builds against
-  the nixpkgs pinned above. Added `--frozen`, because the branch rebases
-  onto master and `npins update` would otherwise report a move whenever it
-  does — bump it with `npins update claude-desktop` when the PR itself
-  moves. The `.deb` version and hash are literals inside `package.nix`, so
-  that is also what updates the app. Drop the pin and take `claude-desktop`
-  from nixpkgs once the PR lands.
+- **`rex`** — Rex, the terminal multiplexer, which no channel carries. The
+  pin is upstream's own prebuilt-release flake, one tarball per release
+  channel, this one `snapshot`. Nothing treats it as a flake: `rex/default.nix`
+  calls its `outputs` with the nixpkgs pinned above standing in for the flake
+  input, so the binary is patchelfed against this nixpkgs and no lock file is
+  read. The tarball carries a `sources.json` naming the Rex release and its
+  checksum, so moving the pin is also what updates Rex. That takes
+  `npins update --full rex`: the URL never changes, so a plain update
+  reports "No Changes" and keeps the old hash, which stops matching the
+  moment upstream publishes a new snapshot. Switch channels by pointing the
+  pin's URL at `stable.tar.gz` instead.
 - **`ardia`** — the Ardia browser, which no channel carries. It tracks the
   stable channel: a release pin with `pre_releases: false`, so the nightlies
   (`-nightly.N` tags) are skipped. Nothing builds from the pinned source;
@@ -155,9 +147,10 @@ The same goes for `shaderbg/lib`, the C half of shaderbg that the extension
 imports as `gi://ShaderBg`. It reaches the Shell through
 `systemd.user.sessionVariables.GI_TYPELIB_PATH` in `home.nix`, which
 environment.d only re-reads at login, so a rebuilt typelib needs a logout too.
-Its `meson.build` names `libmutter-18` literally, exactly as `rounded-blur`
-does, so a mutter bump fails to configure rather than building something the
-Shell would refuse to load.
+Its `meson.build` names `libmutter-51` literally, as does `wpebg/lib`, so a
+mutter bump fails to configure rather than building something the Shell would
+refuse to load. Both extensions list the Shell version in `metadata.json`
+too, and the Shell skips an extension whose version is not named there.
 
 `--file` matters: without it `nixos-rebuild` falls back to
 `/etc/nixos/configuration.nix`, which is not this repo.
@@ -180,7 +173,7 @@ To see what a pin actually changed, before switching:
   this is the same nixpkgs the system is built from. The repo itself
   still uses no flakes.
 
-- **NixOS 26.05 reaches end of life on 2026-12-31.** The pins, both
+- **NixOS 26.11 reaches end of life on 2027-06-30.** The pins, both
   `stateVersion` markers and the Bottles workaround are all tied to that
   release.
 - **A CachyOS-style tuning specialisation has already been tried** —
