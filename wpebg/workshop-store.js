@@ -199,6 +199,8 @@ class WorkshopWindow {
         this.sort.selected = Math.max(0, SORTS.findIndex(({ id }) => id === sortId));
         this.session = new Soup.Session({ timeout: 15, user_agent: 'wpebg/0.1' });
         this.cards = new Map();
+        this.downloads = new Map();
+        this.downloadQueue = [];
         this.setColumns(5);
         for (const [width, columns] of [[1000, 4], [790, 3], [585, 2], [380, 1]]) {
             const breakpoint = new Adw.Breakpoint({
@@ -219,6 +221,12 @@ class WorkshopWindow {
                 this.refreshInstalled();
         });
         this.window.connect('close-request', () => {
+            if (this.downloads.size && !this.closeConfirmed) {
+                this.confirmClose();
+                return true;
+            }
+            for (const job of this.downloads.values())
+                this.cancelDownload(job);
             this.request?.cancel();
             this.clearFilterReload();
             if (this.desktopPreview)
@@ -575,6 +583,26 @@ class WorkshopWindow {
             this.columns[index++ % count].append(button);
     }
 
+    confirmClose() {
+        const count = this.downloads.size;
+        const dialog = new Adw.AlertDialog({
+            heading: 'Cancel Downloads?',
+            body: count === 1 ? 'Closing the window cancels the running download.'
+                : `Closing the window cancels ${count} downloads.`,
+            default_response: 'keep', close_response: 'keep',
+        });
+        dialog.add_response('keep', 'Keep Downloading');
+        dialog.add_response('close', 'Cancel and Close');
+        dialog.set_response_appearance('close', Adw.ResponseAppearance.DESTRUCTIVE);
+        dialog.connect('response', (_dialog, response) => {
+            if (response === 'close') {
+                this.closeConfirmed = true;
+                this.window.close();
+            }
+        });
+        dialog.present(this.window);
+    }
+
     showStatus(title, description, retry) {
         this.status.title = title;
         this.status.description = description;
@@ -628,8 +656,13 @@ class WorkshopWindow {
         });
         installed.add_css_class('workshop-installed');
         previewFrame.add_overlay(installed);
-        this.cards.set(item.publishedfileid, { button, installed });
+        const progress = new Gtk.ProgressBar({ valign: Gtk.Align.END, visible: false });
+        progress.add_css_class('workshop-progress');
+        previewFrame.add_overlay(progress);
+        const card = { button, installed, progress };
+        this.cards.set(item.publishedfileid, card);
         installed.visible = this.installed.has(item.publishedfileid);
+        this.showCardDownload(card, this.downloads.get(item.publishedfileid));
         button.connect('clicked', () => this.showDetails(item, picture.paintable));
         this.columns[index % this.columns.length].append(button);
     }
@@ -691,6 +724,34 @@ class WorkshopWindow {
         }
         body.append(metadata);
 
+        const downloadStatus = new Gtk.Label({ xalign: 0, hexpand: true, ellipsize: Pango.EllipsizeMode.END });
+        downloadStatus.add_css_class('heading');
+        const downloadDetail = new Gtk.Label({ xalign: 1 });
+        downloadDetail.add_css_class('dim-label');
+        downloadDetail.add_css_class('numeric');
+        const downloadBar = new Gtk.ProgressBar({ hexpand: true, valign: Gtk.Align.CENTER });
+        const showLog = new Gtk.Button({ icon_name: 'utilities-terminal-symbolic', tooltip_text: 'Show SteamCMD Log' });
+        const cancelDownload = new Gtk.Button({ icon_name: 'process-stop-symbolic', tooltip_text: 'Cancel Download' });
+        for (const button of [showLog, cancelDownload]) {
+            button.add_css_class('flat');
+            button.add_css_class('circular');
+        }
+        showLog.connect('clicked', () => this.showDownloadLog(this.downloads.get(id)));
+        cancelDownload.connect('clicked', () => this.cancelDownload(this.downloads.get(id)));
+        const downloadText = new Gtk.Box({ spacing: 12 });
+        downloadText.append(downloadStatus);
+        downloadText.append(downloadDetail);
+        const downloadRow = new Gtk.Box({ spacing: 6 });
+        for (const widget of [downloadBar, showLog, cancelDownload])
+            downloadRow.append(widget);
+        const downloadBox = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL, spacing: 4, visible: false,
+            margin_top: 10, margin_start: 20, margin_end: 14,
+        });
+        downloadBox.append(downloadText);
+        downloadBox.append(downloadRow);
+        toolbar.add_bottom_bar(downloadBox);
+
         const actions = new Adw.WrapBox({
             child_spacing: 8, line_spacing: 8,
             margin_top: 8, margin_bottom: 12, margin_start: 20, margin_end: 20,
@@ -721,13 +782,13 @@ class WorkshopWindow {
             menu.append('Use Another Steam Account', 'download.change-account');
             const actions = new Gio.SimpleActionGroup();
             const changeAccount = new Gio.SimpleAction({ name: 'change-account' });
-            changeAccount.connect('activate', () => this.download(item, { changeAccount: true }));
+            changeAccount.connect('activate', () => this.requestDownload(item, { changeAccount: true }));
             actions.add_action(changeAccount);
             download.insert_action_group('download', actions);
             download.menu_model = menu;
         }
         download.add_css_class('suggested-action');
-        download.connect('clicked', () => this.download(item));
+        download.connect('clicked', () => this.requestDownload(item));
         actions.append(download);
         const apply = new Gtk.Button({ label: 'Set as Wallpaper' });
         apply.add_css_class('suggested-action');
@@ -737,23 +798,39 @@ class WorkshopWindow {
         const update = () => {
             const project = this.installed.get(id);
             const active = project?.dir === this.settings.get_string('item');
+            const job = this.downloads.get(id);
             previewButton.visible = Boolean(project?.video || remoteMedia);
             desktop.visible = Boolean(project?.video);
-            download.visible = Boolean(STEAMCMD) && !project;
+            download.visible = Boolean(STEAMCMD) && !project && !job;
+            downloadBox.visible = Boolean(job);
+            if (job) {
+                downloadStatus.label = job.status;
+                downloadDetail.label = job.detail;
+                if (job.fraction !== null)
+                    downloadBar.fraction = job.fraction;
+                showLog.visible = Boolean(job.terminal);
+                cancelDownload.sensitive = !job.cancelling;
+            }
             apply.visible = Boolean(project);
             apply.sensitive = !active;
             apply.label = active ? 'Current Wallpaper' : 'Set as Wallpaper';
         };
         apply.connect('clicked', () => {
-            this.refreshInstalled();
-            const project = this.installed.get(id);
-            if (project?.video && this.settings.set_string('item', project.dir))
+            if (this.setWallpaper(id))
                 update();
         });
         this.detailUpdate = update;
+        this.detailPulse = () => {
+            const job = this.downloads.get(id);
+            if (job?.fraction === null && !job.prompt)
+                downloadBar.pulse();
+        };
         dialog.connect('closed', () => {
             request.cancel();
-            this.detailUpdate = null;
+            if (this.detailUpdate === update) {
+                this.detailUpdate = null;
+                this.detailPulse = null;
+            }
         });
         update();
         const preview = previewUrl(item.preview_url, 960);
@@ -876,52 +953,245 @@ class WorkshopWindow {
         video.media_stream = stream;
     }
 
-    download(item, { changeAccount = false } = {}) {
-        const dialog = new Adw.Dialog({ title: 'Download Wallpaper', content_width: 540 });
-        const toolbar = new Adw.ToolbarView();
-        toolbar.add_top_bar(new Adw.HeaderBar());
-        dialog.set_child(toolbar);
-
-        const form = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL, spacing: 12,
-            margin_top: 12, margin_bottom: 16, margin_start: 16, margin_end: 16,
-        });
-        toolbar.set_content(form);
-        const savedAccount = this.settings.get_string('workshop-steam-account');
-        const account = new Adw.EntryRow({ title: 'Steam account name', text: savedAccount });
-        const group = new Adw.PreferencesGroup({
-            description: 'Use the Steam account that owns Wallpaper Engine.',
-        });
-        group.add(account);
-        form.append(group);
-        const start = new Gtk.Button({ label: 'Start Download', halign: Gtk.Align.END });
-        start.add_css_class('suggested-action');
-        form.append(start);
-        const validAccount = () => STEAM_ACCOUNT.test(account.text);
-        const sync = () => { start.sensitive = validAccount(); };
-        account.connect('changed', sync);
-        sync();
-        const begin = () => this.runDownload(item, account.text, dialog, toolbar, form);
-        start.connect('clicked', begin);
-        account.connect('entry-activated', () => {
-            if (validAccount())
-                start.emit('clicked');
-        });
-        dialog.present(this.window);
-        if (!changeAccount && validAccount())
-            begin();
-        else
-            account.grab_focus();
-    }
-
-    runDownload(item, account, dialog, toolbar, form) {
-        const root = steamCmdDirectory;
-        const downloadProgress = new SteamDownloadProgress(root, item.publishedfileid);
-        const isolatedHome = GLib.build_filenamev([root, 'home']);
-        if (GLib.mkdir_with_parents(isolatedHome, 0o700) < 0) {
-            this.overlay.add_toast(new Adw.Toast({ title: 'Could not create the download folder' }));
+    requestDownload(item, { changeAccount = false } = {}) {
+        const saved = this.settings.get_string('workshop-steam-account');
+        if (!changeAccount && STEAM_ACCOUNT.test(saved)) {
+            this.startDownload(item, saved);
             return;
         }
+
+        const account = new Adw.EntryRow({ title: 'Steam account name', text: saved });
+        const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE });
+        list.add_css_class('boxed-list');
+        list.append(account);
+        const dialog = new Adw.AlertDialog({
+            heading: 'Download with Steam',
+            body: 'Use the Steam account that owns Wallpaper Engine.',
+            extra_child: list, default_response: 'download', close_response: 'cancel',
+        });
+        dialog.add_response('cancel', 'Cancel');
+        dialog.add_response('download', 'Download');
+        dialog.set_response_appearance('download', Adw.ResponseAppearance.SUGGESTED);
+        const valid = () => STEAM_ACCOUNT.test(account.text);
+        const sync = () => dialog.set_response_enabled('download', valid());
+        account.connect('changed', sync);
+        sync();
+        let started = false;
+        const start = () => {
+            started = true;
+            this.startDownload(item, account.text);
+        };
+        account.connect('entry-activated', () => {
+            if (valid()) {
+                start();
+                dialog.close();
+            }
+        });
+        dialog.connect('response', (_dialog, response) => {
+            if (response === 'download' && !started)
+                start();
+        });
+        dialog.present(this.window);
+        account.grab_focus();
+    }
+
+    startDownload(item, account) {
+        const id = item.publishedfileid;
+        if (this.downloads.has(id))
+            return;
+        const job = { item, account, status: 'Waiting for the current download', fraction: 0, detail: '' };
+        this.downloads.set(id, job);
+        this.downloadQueue.push(job);
+        this.downloadPulse ??= GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            if (!this.downloads.size) {
+                this.downloadPulse = null;
+                return GLib.SOURCE_REMOVE;
+            }
+            for (const [jobId, { fraction, prompt }] of this.downloads) {
+                if (fraction === null && !prompt)
+                    this.cards.get(jobId)?.progress.pulse();
+            }
+            this.detailPulse?.();
+            return GLib.SOURCE_CONTINUE;
+        });
+        this.downloadChanged(job);
+        this.nextDownload();
+    }
+
+    nextDownload() {
+        if (this.activeDownload || !this.downloadQueue.length)
+            return;
+        this.activeDownload = this.downloadQueue.shift();
+        this.runDownload(this.activeDownload);
+    }
+
+    downloadChanged(job) {
+        const card = this.cards.get(job.item.publishedfileid);
+        if (card)
+            this.showCardDownload(card, this.downloads.get(job.item.publishedfileid));
+        this.detailUpdate?.();
+    }
+
+    showCardDownload({ progress }, job) {
+        progress.visible = Boolean(job);
+        if (job && job.fraction !== null)
+            progress.fraction = job.fraction;
+    }
+
+    setDownload(job, status, fraction = null, detail = '') {
+        Object.assign(job, { status, fraction, detail });
+        this.downloadChanged(job);
+    }
+
+    cancelDownload(job) {
+        if (!job || job.finished || job.cancelling)
+            return;
+        job.cancelling = true;
+        const queued = this.downloadQueue.indexOf(job);
+        if (queued >= 0) {
+            this.downloadQueue.splice(queued, 1);
+            this.downloads.delete(job.item.publishedfileid);
+            this.downloadChanged(job);
+            return;
+        }
+        this.closePrompt(job);
+        this.setDownload(job, 'Cancelling download');
+        job.spawn?.cancel();
+        job.sendInput?.('\x03').catch(() => {});
+    }
+
+    closePrompt(job) {
+        if (!job.prompt)
+            return;
+        job.prompt.forced = true;
+        job.prompt.dialog.force_close();
+        job.prompt = null;
+    }
+
+    promptDownload(job, kind, key) {
+        const [heading, body, field] = {
+            password: ['Sign In to Steam', `Enter the Steam password for ${job.account}.`, 'Password'],
+            guard: ['Steam Guard Code', 'Enter the code from the Steam Mobile app or from the email Steam sent you.', 'Code'],
+            approve: ['Approve the Sign-In', 'Confirm this sign-in in the Steam Mobile app. The download continues afterwards.'],
+        }[kind];
+        const dialog = new Adw.AlertDialog({ heading, body, close_response: 'cancel' });
+        dialog.add_response('cancel', 'Cancel Download');
+        const prompt = { kind, key, dialog };
+        job.prompt = prompt;
+        this.setDownload(job, heading);
+
+        const submit = text => {
+            prompt.done = true;
+            job.answeredKey = key;
+            this.setDownload(job, 'Verifying the sign-in');
+            job.sendInput(text + '\r').catch(() => {
+                job.answeredKey = null;
+                if (!job.finished && !job.cancelling)
+                    this.setDownload(job, 'Could not send this response to SteamCMD');
+            });
+        };
+        let entry = null;
+        if (field) {
+            entry = kind === 'password' ? new Adw.PasswordEntryRow({ title: field }) : new Adw.EntryRow({ title: field });
+            const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE });
+            list.add_css_class('boxed-list');
+            list.append(entry);
+            dialog.extra_child = list;
+            dialog.add_response('submit', kind === 'password' ? 'Sign In' : 'Verify');
+            dialog.set_response_appearance('submit', Adw.ResponseAppearance.SUGGESTED);
+            dialog.default_response = 'submit';
+            const sync = () => dialog.set_response_enabled('submit', Boolean(entry.text));
+            entry.connect('changed', sync);
+            sync();
+            entry.connect('entry-activated', () => {
+                if (entry.text && !prompt.done) {
+                    submit(entry.text);
+                    dialog.close();
+                }
+            });
+        } else {
+            dialog.add_response('close', 'Close');
+            dialog.default_response = 'close';
+        }
+        dialog.connect('response', (_dialog, response) => {
+            if (job.prompt === prompt)
+                job.prompt = null;
+            if (prompt.done || prompt.forced)
+                return;
+            if (response === 'submit')
+                submit(entry.text);
+            else if (response === 'cancel')
+                this.cancelDownload(job);
+        });
+        dialog.connect('closed', () => {
+            if (entry)
+                entry.text = '';
+        });
+        dialog.present(this.window);
+        entry?.grab_focus();
+    }
+
+    showDownloadLog(job) {
+        if (!job?.terminal || job.terminal.get_parent())
+            return;
+        const dialog = new Adw.Dialog({ title: 'SteamCMD Log', content_width: 680, content_height: 420 });
+        const toolbar = new Adw.ToolbarView();
+        toolbar.add_top_bar(new Adw.HeaderBar());
+        if (job.failure)
+            toolbar.add_top_bar(new Adw.Banner({ title: job.failure, revealed: true }));
+        const scroller = new Gtk.ScrolledWindow({ child: job.terminal, hscrollbar_policy: Gtk.PolicyType.NEVER });
+        toolbar.set_content(scroller);
+        dialog.set_child(toolbar);
+        // The terminal outlives the dialog while SteamCMD keeps running.
+        dialog.connect('closed', () => { scroller.child = null; });
+        dialog.present(this.window);
+    }
+
+    setWallpaper(id) {
+        this.refreshInstalled();
+        const project = this.installed.get(id);
+        return Boolean(project?.video) && this.settings.set_string('item', project.dir);
+    }
+
+    downloadFinished(job, message) {
+        const id = job.item.publishedfileid;
+        this.closePrompt(job);
+        job.terminal.input_enabled = false;
+        this.downloads.delete(id);
+        this.activeDownload = null;
+        this.refreshInstalled();
+        if (this.installed.has(id)) {
+            this.settings.set_string('workshop-steam-account', job.account);
+            const toast = new Adw.Toast({
+                title: `Downloaded “${job.item.title}”`, use_markup: false, button_label: 'Set as Wallpaper',
+            });
+            toast.connect('button-clicked', () => this.setWallpaper(id));
+            this.overlay.add_toast(toast);
+        } else if (!job.cancelling) {
+            job.failure = message;
+            const toast = new Adw.Toast({
+                title: `Could not download “${job.item.title}”`, use_markup: false,
+                button_label: 'Show Log', timeout: 0,
+            });
+            toast.connect('button-clicked', () => this.showDownloadLog(job));
+            this.overlay.add_toast(toast);
+        }
+        this.downloadChanged(job);
+        this.nextDownload();
+    }
+
+    runDownload(job) {
+        const { item, account } = job;
+        const root = steamCmdDirectory;
+        const isolatedHome = GLib.build_filenamev([root, 'home']);
+        const terminal = new Vte.Terminal({ scrollback_lines: 500, allow_hyperlink: false });
+        job.terminal = terminal;
+        if (GLib.mkdir_with_parents(isolatedHome, 0o700) < 0) {
+            job.finished = true;
+            this.downloadFinished(job, 'Could not create the download folder');
+            return;
+        }
+        const downloadProgress = new SteamDownloadProgress(root, item.publishedfileid);
         const environment = [
             'LC_ALL=C',
             `WPEBG_STEAMCMD_ROOT=${root}`,
@@ -930,64 +1200,28 @@ class WorkshopWindow {
             `XDG_CONFIG_HOME=${isolatedHome}/.config`,
             `XDG_CACHE_HOME=${isolatedHome}/.cache`,
         ];
-        const terminal = new Vte.Terminal({
-            height_request: 220, scrollback_lines: 200, allow_hyperlink: false,
-        });
-        const status = new Gtk.Label({ label: 'Starting SteamCMD', wrap: true, xalign: 0 });
-        const bar = new Gtk.ProgressBar();
-        const prompt = new Adw.PreferencesGroup({ visible: false });
-        const secret = new Adw.PasswordEntryRow({ show_apply_button: true });
-        prompt.add(secret);
-        const details = new Gtk.Expander({ label: 'SteamCMD Log' });
-        details.set_child(new Gtk.ScrolledWindow({ child: terminal, hscrollbar_policy: Gtk.PolicyType.NEVER }));
-        const cancel = new Gtk.Button({ label: 'Cancel Download', halign: Gtk.Align.END, margin_top: 6 });
-        const progress = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL, spacing: 10,
-            margin_top: 12, margin_bottom: 16, margin_start: 16, margin_end: 16,
-        });
-        for (const widget of [status, bar, prompt, details, cancel])
-            progress.append(widget);
-        toolbar.set_content(progress);
-        dialog.can_close = false;
+        this.setDownload(job, 'Starting SteamCMD');
 
-        let finished = false;
-        let cancelling = false;
-        let fraction = null;
         let nativeWorkshopProgress = false;
         let lastConsoleLine = '';
-        let promptKey;
-        let answeredKey;
-        const pulse = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-            if (fraction === null && !prompt.visible)
-                bar.pulse();
-            return GLib.SOURCE_CONTINUE;
-        });
-        const showProgress = (value, text = null) => {
-            fraction = value;
-            bar.text = text;
-            bar.show_text = value !== null;
-            if (value !== null)
-                bar.fraction = value;
-        };
         const sample = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-            if (cancelling || prompt.visible)
+            if (job.cancelling || job.prompt)
                 return GLib.SOURCE_CONTINUE;
             const estimate = downloadProgress.read();
             if (estimate?.committing) {
-                status.label = 'Installing the downloaded wallpaper';
-                showProgress(1);
+                this.setDownload(job, 'Installing the wallpaper', 1);
             } else if (estimate && !nativeWorkshopProgress) {
                 const value = Math.min(estimate.done / estimate.total, 0.99);
                 const written = GLib.format_size(estimate.done);
                 const total = GLib.format_size(estimate.total);
                 const speed = estimate.speed ? ` · ${GLib.format_size(estimate.speed)}/s` : '';
-                status.label = 'Downloading wallpaper from Steam';
-                showProgress(value, `${Math.floor(value * 100)}% · ${written} of ${total}${speed}`);
+                this.setDownload(job, 'Downloading', value,
+                    `${Math.floor(value * 100)}% · ${written} of ${total}${speed}`);
             }
             return GLib.SOURCE_CONTINUE;
         });
         terminal.connect('contents-changed', () => {
-            if (finished || cancelling)
+            if (job.finished || job.cancelling)
                 return;
             const [, row] = terminal.get_cursor_position();
             const [output] = terminal.get_text_range_format(
@@ -998,114 +1232,67 @@ class WorkshopWindow {
             const password = /^password:$/i.test(line);
             const guard = /^(?:(?:please )?enter (?:the |your )?)?(?:(?:steam[ -]?)?guard|two[ -]factor|auth(?:entication|enticator)?|email|confirmation)?\s*code:$/i.test(line);
             if (password || guard) {
-                promptKey = `${row}:${line}`;
-                if (promptKey !== answeredKey && !prompt.visible) {
-                    secret.title = password ? 'Steam password' : 'Steam Guard code';
-                    status.label = password ? 'Sign in to Steam' : 'Verify your Steam sign-in';
-                    showProgress(null);
-                    prompt.visible = true;
-                    secret.grab_focus();
+                const key = `${row}:${line}`;
+                if (key !== job.answeredKey && job.prompt?.key !== key) {
+                    this.closePrompt(job);
+                    this.promptDownload(job, password ? 'password' : 'guard', key);
                 }
                 return;
             }
 
-            promptKey = null;
-            if (prompt.visible) {
-                secret.text = '';
-                prompt.visible = false;
-            }
+            if (job.prompt && job.prompt.kind !== 'approve')
+                this.closePrompt(job);
             if (line === lastConsoleLine)
                 return;
             lastConsoleLine = line;
             const percentage = line.match(/\[\s*(\d+(?:\.\d+)?)%\]|\bprogress:\s*(\d+(?:\.\d+)?)\s*%?/i);
+            let status = null;
+            let fraction = null;
             if (percentage) {
                 nativeWorkshopProgress ||= Boolean(percentage[2]);
-                status.label = percentage[1] ? 'Updating SteamCMD' : 'Downloading wallpaper';
-                showProgress(Math.min(1, Number(percentage[1] ?? percentage[2]) / 100));
+                status = percentage[1] ? 'Updating SteamCMD' : 'Downloading';
+                fraction = Math.min(1, Number(percentage[1] ?? percentage[2]) / 100);
             } else if (/\b(?:Downloading item|Starting Workshop download)\b/i.test(line)) {
-                status.label = 'Downloading wallpaper from Steam';
-                showProgress(null);
+                status = 'Downloading';
             } else if (/\b(?:Success\. Downloaded item|Download item \d+ result\s*:\s*OK)\b/i.test(line)) {
-                status.label = 'Checking the downloaded wallpaper';
-                showProgress(1);
+                status = 'Checking the download';
+                fraction = 1;
             } else if (/\b(?:logging in|connecting.*Steam)\b/i.test(line)) {
-                status.label = 'Connecting to Steam';
-                showProgress(null);
+                status = 'Connecting to Steam';
             } else if (/\b(?:confirm|approve).*(?:Steam Guard|Steam Mobile|mobile app)\b/i.test(line)) {
-                status.label = 'Approve the sign-in in Steam Guard';
-                showProgress(null);
+                if (job.prompt?.kind !== 'approve')
+                    this.promptDownload(job, 'approve', line);
+                return;
+            }
+            if (status) {
+                this.closePrompt(job);
+                this.setDownload(job, status, fraction);
             }
         });
-        const sendInput = async text => {
+        job.sendInput = async text => {
             const pty = terminal.get_pty();
             if (pty) {
-                // The log can be collapsed, so write to the PTY directly.
+                // The log is usually not on screen, so write to the PTY directly.
                 const input = GioUnix.OutputStream.new(pty.get_fd(), false);
                 await input.write_all_async(new TextEncoder().encode(text), GLib.PRIORITY_DEFAULT, null);
             }
         };
-        const submitSecret = () => {
-            if (!prompt.visible || !promptKey || !secret.text)
-                return;
-            answeredKey = promptKey;
-            const text = secret.text + '\r';
-            secret.text = '';
-            prompt.visible = false;
-            status.label = 'Verifying Steam sign-in';
-            sendInput(text).catch(() => {
-                if (!finished && !cancelling) {
-                    answeredKey = null;
-                    prompt.visible = true;
-                    status.label = 'Could not send this response to SteamCMD. Try again.';
-                }
-            });
-        };
-        secret.connect('apply', submitSecret);
-        secret.connect('entry-activated', submitSecret);
 
-        const spawn = new Gio.Cancellable();
         const finish = message => {
-            if (finished)
+            if (job.finished)
                 return;
-            finished = true;
-            GLib.Source.remove(pulse);
+            job.finished = true;
             GLib.Source.remove(sample);
-            dialog.can_close = true;
-            terminal.input_enabled = false;
-            secret.text = '';
-            prompt.visible = false;
-            this.refreshInstalled();
-            if (this.installed.has(item.publishedfileid)) {
-                this.settings.set_string('workshop-steam-account', account);
-                dialog.close();
-                this.overlay.add_toast(new Adw.Toast({ title: 'Wallpaper downloaded' }));
-                return;
-            }
-            bar.visible = false;
-            status.label = cancelling ? 'Download cancelled' : message;
-            cancel.label = 'Back';
-            cancel.sensitive = true;
+            this.downloadFinished(job, message);
         };
-        cancel.connect('clicked', () => {
-            if (finished) {
-                toolbar.set_content(form);
-            } else {
-                cancelling = true;
-                cancel.sensitive = false;
-                secret.text = '';
-                prompt.visible = false;
-                status.label = 'Cancelling download';
-                spawn.cancel();
-                sendInput('\x03').catch(() => {});
-            }
-        });
-        terminal.connect('child-exited', () => finish('SteamCMD did not deliver a playable video. See the output below.'));
+        job.spawn = new Gio.Cancellable();
+        terminal.connect('child-exited', () => finish('SteamCMD did not deliver a playable video.'));
         terminal.spawn_async(Vte.PtyFlags.DEFAULT, root,
             [STEAMCMD, '+force_install_dir', root, '+login', account,
                 '+workshop_download_item', APP_ID, item.publishedfileid, '+quit'],
-            environment, GLib.SpawnFlags.DEFAULT, null, -1, spawn, (_terminal, _pid, error) => {
+            environment, GLib.SpawnFlags.DEFAULT, null, -1, job.spawn, (_terminal, _pid, error) => {
                 if (error)
-                    finish('Could not start SteamCMD');
+                    finish(job.cancelling ? null : 'Could not start SteamCMD');
             });
     }
 
@@ -1203,6 +1390,18 @@ app.connect('startup', () => {
         button.workshop-card:hover .workshop-caption,
         button.workshop-card:focus-visible .workshop-caption {
             opacity: 1;
+        }
+        progressbar.workshop-progress {
+            margin: 0 10px 10px;
+        }
+        progressbar.workshop-progress > trough {
+            min-height: 6px;
+            border-radius: 999px;
+            background: alpha(black, .6);
+        }
+        progressbar.workshop-progress > trough > progress {
+            min-height: 6px;
+            border-radius: 999px;
         }
         .workshop-installed, .workshop-approved {
             padding: 5px;

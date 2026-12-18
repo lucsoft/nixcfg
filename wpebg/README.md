@@ -33,15 +33,17 @@ for downloaded videos and listings with animated or video previews on Steam.
 For a downloaded video, **Preview on Desktop** shows it on the GNOME
 background for 15 seconds. The selected wallpaper returns automatically.
 On x86-64,
-**Download** runs Valve's SteamCMD inside the viewer. Use the Steam account
-that owns Wallpaper Engine. The viewer shows password and Steam Guard
-prompts as native fields if SteamCMD requests them and displays the
-progress reported by SteamCMD. When SteamCMD only logs the staging
-total, the viewer estimates progress from the bytes SteamCMD writes.
-After a successful download, the next
-download starts with the same account. Use **Use Another Steam Account**
-in the Download menu to change it.
-The detailed console output is available under **SteamCMD Log**.
+**Download** runs Valve's SteamCMD in the background. The first download asks
+for the Steam account that owns Wallpaper Engine; after a successful one, the
+next downloads start straight away with it. Progress shows in the details
+and on the wallpaper's card, measured from the files SteamCMD stages. Further
+downloads wait in a queue. A dialog opens only when SteamCMD asks for a
+password or a Steam Guard code, or wants the sign-in approved in the Steam
+Mobile app. Use **Use Another Steam Account** in the Download menu to change
+the account. The console output is behind the terminal button next to the
+progress bar, and in **Show Log** on the toast of a failed download.
+SteamCMD runs in its own network namespace, so Steam treats it as a separate
+machine and does not log the desktop Steam client off.
 The viewer keeps these downloads in its own data directory and offers
 **Set as Wallpaper** when it finds the downloaded video.
 
