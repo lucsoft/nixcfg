@@ -61,9 +61,9 @@
     },
     "rex": {
       "type": "Url",
-      "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
+      "url": "https://pkgs.superlogical.com/rex/nix/stable.tar.gz",
       "unpack": true,
-      "hash": "sha256-h/H3N7vi1E0L+jrIEOTjDgeClHqxgVjyFEsTuEClseo="
+      "hash": "sha256-XsMHbwTwIsvGv53ffvOh1uXjt6u3FiDJWQxrCCQEXO0="
     },
     "steamos-manager": {
       "type": "GitRelease",

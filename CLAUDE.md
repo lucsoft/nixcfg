@@ -71,15 +71,17 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   describes this board, because upstream's own device table is handhelds only.
 - **`rex`** — Rex, the terminal multiplexer, which no channel carries. The
   pin is upstream's own prebuilt-release flake, one tarball per release
-  channel, this one `snapshot`. Nothing treats it as a flake: `rex/default.nix`
+  channel, this one `stable`, which moves only on a release (`snapshot`
+  moves almost daily, and every move breaks the stored hash). Nothing treats it as a flake: `rex/default.nix`
   calls its `outputs` with the nixpkgs pinned above standing in for the flake
   input, so the binary is patchelfed against this nixpkgs and no lock file is
   read. The tarball carries a `sources.json` naming the Rex release and its
   checksum, so moving the pin is also what updates Rex. That takes
   `npins update --full rex`: the URL never changes, so a plain update
   reports "No Changes" and keeps the old hash, which stops matching the
-  moment upstream publishes a new snapshot. Switch channels by pointing the
-  pin's URL at `stable.tar.gz` instead.
+  moment upstream publishes a new snapshot. Switch channels by re-adding the pin with
+  `snapshot.tar.gz` instead, and set `"unpack": true` in the lock file,
+  because `npins add url` writes `false`.
 - **`ardia`** — the Ardia browser, which no channel carries. It tracks the
   stable channel: a release pin with `pre_releases: false`, so the nightlies
   (`-nightly.N` tags) are skipped. Nothing builds from the pinned source;
