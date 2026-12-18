@@ -7,13 +7,7 @@
 # for the pair. Keeping them apart keeps that promise intact — and keeps the
 # cheap answer cheap, which is the order the app asks its questions in.
 #
-# Same trade-off as versions.nix otherwise: nixpkgs and home-manager come in
-# as arguments so the new pins can be evaluated without touching the repo,
-# while the config files are read where they lie and so reach any *other*
-# pin through their own `import ./npins` — nixpkgs-unstable, today. A move
-# there is therefore not counted. It feeds one sandboxed program.
-
-{ nixpkgs, homeManager, repo }:
+{ nixpkgs, homeManager, repo, lockfile }:
 
 let
   pkgs = import nixpkgs { config.allowUnfree = true; };
@@ -30,6 +24,9 @@ in
   home = (import "${homeManager}/modules" {
     inherit pkgs;
     configuration = "${repo}/home.nix";
+    extraSpecialArgs.npinsSources = (import "${repo}/npins") {
+      input = builtins.fromJSON (builtins.readFile lockfile);
+    };
     check = false;
   }).activationPackage;
 }

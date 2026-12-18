@@ -17,7 +17,7 @@
 # btop sits in home.packages and would look like an app. The app sorts that
 # out afterwards, by which packages ship a desktop launcher.
 
-{ nixpkgs, homeManager, repo }:
+{ nixpkgs, homeManager, repo, lockfile }:
 
 let
   pkgs = import nixpkgs { config.allowUnfree = true; };
@@ -29,6 +29,9 @@ let
   hm = (import "${homeManager}/modules" {
     inherit pkgs;
     configuration = "${repo}/home.nix";
+    extraSpecialArgs.npinsSources = (import "${repo}/npins") {
+      input = builtins.fromJSON (builtins.readFile lockfile);
+    };
     check = false;
   }).config;
 

@@ -226,13 +226,10 @@ def compare(repo, old_rev, new_rev, report=lambda text: None):
     return {"total": total, "subjects": subjects, "complete": len(commits) >= total}
 
 
-# Which pins can explain what is installed. versions.nix evaluates the two
-# configs against nixpkgs and home-manager and against nothing else, so a
-# commit from any other pin cannot be attributed to a package on this
-# machine. nixpkgs-unstable is the reason this matters: it feeds one
-# sandboxed program, but its commits name the same packages the stable tree
-# carries, and matching those against the closure reports a bump that is not
-# coming. Leaving them out hides nothing — the pin still shows as moved.
+# Only use commits from nixpkgs and home-manager for closure-wide matching.
+# Other pins can feed individual packages, whose versions are evaluated
+# directly. Matching nixpkgs-unstable commits against the stable closure,
+# for example, would report bumps to packages the machine gets from stable.
 CLOSURE_PINS = ("nixpkgs", "home-manager")
 
 
@@ -267,21 +264,15 @@ def changelog_for(package, subjects):
 # -----------------------------------------------------------------------------
 # evaluation — which of my packages change
 # -----------------------------------------------------------------------------
-def eval_cache(prefix, nixpkgs, home_manager, repo, expression):
-    """Where the answer for one pins-plus-configs-plus-expression triple goes.
-
-    A pin is an immutable store path and the two config files decide what is
-    in play, so an answer only goes stale when one of those changes. The
-    expression counts as one of them: leaving it out means a changed .nix
-    file keeps being answered from a cache the old one built — which fails
-    silently, as an empty diff rather than an error.
-    """
+def eval_cache(prefix, nixpkgs, home_manager, repo, expression, lockfile):
+    """Cache by lockfile, resolved Nix inputs, configs, and expression."""
     key = hashlib.sha256()
     for part in (nixpkgs, home_manager):
         key.update(str(part).encode())
     for name in ("configuration.nix", "home.nix"):
         key.update(Path(repo, name).read_bytes())
     key.update(Path(expression).read_bytes())
+    key.update(Path(lockfile).read_bytes())
     return CACHE / f"{prefix}-{key.hexdigest()[:16]}.json"
 
 
@@ -294,10 +285,10 @@ def trim_cache(prefix):
         stale.unlink(missing_ok=True)
 
 
-def package_versions(nixpkgs, home_manager, repo):
+def package_versions(nixpkgs, home_manager, repo, lockfile):
     """Top-level package versions for one pin set, cached."""
     cached = eval_cache("versions", nixpkgs, home_manager, repo,
-                        eval_expression())
+                        eval_expression(), lockfile)
     if cached.is_file():
         return json.loads(cached.read_text())
 
@@ -307,6 +298,7 @@ def package_versions(nixpkgs, home_manager, repo):
             "--argstr", "nixpkgs", str(nixpkgs),
             "--argstr", "homeManager", str(home_manager),
             "--argstr", "repo", str(repo),
+            "--argstr", "lockfile", str(Path(lockfile).resolve()),
             str(eval_expression()),
         ],
         check=True, capture_output=True, text=True,
@@ -328,7 +320,7 @@ FETCH_SIZES = re.compile(
 DRY_RUN_TIMEOUT = 120
 
 
-def download_estimate(nixpkgs, home_manager, repo):
+def download_estimate(nixpkgs, home_manager, repo, lockfile):
     """What a rebuild would pull in, without pulling any of it.
 
     nix answers this for a derivation it has never built: --dry-run asks the
@@ -340,7 +332,7 @@ def download_estimate(nixpkgs, home_manager, repo):
     there is nothing to fetch.
     """
     cached = eval_cache("download", nixpkgs, home_manager, repo,
-                        sizes_expression())
+                        sizes_expression(), lockfile)
     if cached.is_file():
         return json.loads(cached.read_text()) or None
 
@@ -350,6 +342,7 @@ def download_estimate(nixpkgs, home_manager, repo):
             "--argstr", "nixpkgs", str(nixpkgs),
             "--argstr", "homeManager", str(home_manager),
             "--argstr", "repo", str(repo),
+            "--argstr", "lockfile", str(Path(lockfile).resolve()),
             str(sizes_expression()),
         ],
         check=True, capture_output=True, text=True,
@@ -582,8 +575,8 @@ def package_changes(repo, old_lockfile, new_lockfile, subjects=()):
     comparison cannot see. Which category an entry lands in is decided by
     whether the configs declare it — never by which evidence found it.
     """
-    before = package_versions(*store_paths(old_lockfile), repo)
-    after = package_versions(*store_paths(new_lockfile), repo)
+    before = package_versions(*store_paths(old_lockfile), repo, old_lockfile)
+    after = package_versions(*store_paths(new_lockfile), repo, new_lockfile)
     launchers = launcher_prefixes()
 
     def diff(key):
@@ -943,7 +936,7 @@ def survey(repo, lockfile, workdir, report=lambda text: None):
     # stands without it — the window simply does not say how big this is.
     report("Asking the cache how big this is…")
     try:
-        detail["download"] = download_estimate(*store_paths(probed), repo)
+        detail["download"] = download_estimate(*store_paths(probed), repo, probed)
     except (OSError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired, ValueError):
         pass
