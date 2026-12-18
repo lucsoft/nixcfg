@@ -22,6 +22,7 @@ const SORTS = [
 ];
 const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
 const STEAM_ACCOUNT = /^[A-Za-z0-9_]{3,64}$/;
+const APPROVED_TAG = 'Approved';
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
@@ -83,6 +84,10 @@ function previewUrl(url, width = 480) {
     const match = typeof url === 'string' &&
         url.match(/^https:\/\/(?:images|steamuserimages)\.steamusercontent\.com\/ugc\/[\w/]+/);
     return match ? (width ? match[0] + `?imw=${width}&ima=fit` : match[0]) : null;
+}
+
+function isApproved(item) {
+    return item.tags?.some(tag => tag.tag === APPROVED_TAG) ?? false;
 }
 
 class WorkshopWindow {
@@ -323,6 +328,15 @@ class WorkshopWindow {
         sidebar.set_content(new Gtk.ScrolledWindow({
             hscrollbar_policy: Gtk.PolicyType.NEVER, child: sections,
         }));
+        const curation = new Adw.PreferencesGroup({ title: 'Curation' });
+        const approval = new Adw.ComboRow({
+            title: 'Team approval',
+            selected: this.tags.include.includes(APPROVED_TAG) ? 1 :
+                this.tags.exclude.includes(APPROVED_TAG) ? 2 : 0,
+            model: Gtk.StringList.new(['Any', 'Approved only', 'Exclude approved']),
+        });
+        curation.add(approval);
+        sections.append(curation);
         const ratings = new Adw.PreferencesGroup({ title: 'Rating' });
         const rating = new Adw.ComboRow({
             title: 'Minimum stars', selected: this.minRating,
@@ -370,7 +384,9 @@ class WorkshopWindow {
         const refreshSuggestions = [];
         for (const group of available) {
             const groupRules = [];
-            const tags = group.tags.filter(tag => !tag.admin_only);
+            const tags = group.tags.filter(tag => !tag.admin_only && tag.name !== APPROVED_TAG);
+            if (!tags.length)
+                continue;
             const searchable = group.name === 'Genre' || tags.length > 10;
             const section = new Adw.PreferencesGroup({ title: group.name });
             sections.append(section);
@@ -436,6 +452,10 @@ class WorkshopWindow {
         const saveFilters = () => {
             const include = rules.filter(({ state }) => state === 'include').map(({ tag }) => tag);
             const exclude = rules.filter(({ state }) => state === 'exclude').map(({ tag }) => tag);
+            if (approval.selected === 1)
+                include.push(APPROVED_TAG);
+            else if (approval.selected === 2)
+                exclude.push(APPROVED_TAG);
             this.settings.set_value('workshop-tags', new GLib.Variant('(asas)', [include, exclude]));
             this.setTags(include, exclude);
             reset.sensitive = Boolean(include.length || exclude.length || this.minRating);
@@ -459,6 +479,7 @@ class WorkshopWindow {
             updateSuggestions();
             saveFilters();
         });
+        approval.connect('notify::selected', saveFilters);
         rating.connect('notify::selected', () => {
             this.minRating = rating.selected;
             this.settings.set_uint('workshop-min-rating', this.minRating);
@@ -468,10 +489,9 @@ class WorkshopWindow {
             for (const rule of rules)
                 setState(rule, null);
             updateSuggestions();
-            if (rating.selected)
-                rating.selected = 0;
-            else
-                saveFilters();
+            approval.selected = 0;
+            rating.selected = 0;
+            saveFilters();
         });
     }
 
@@ -544,6 +564,14 @@ class WorkshopWindow {
         title.add_css_class('heading');
         title.add_css_class('workshop-caption');
         previewFrame.add_overlay(title);
+        if (isApproved(item)) {
+            const approved = new Gtk.Label({
+                label: 'Approved', tooltip_text: 'Hand-picked by the Wallpaper Engine team',
+                halign: Gtk.Align.START, valign: Gtk.Align.START, margin_top: 8, margin_start: 8,
+            });
+            approved.add_css_class('workshop-approved');
+            previewFrame.add_overlay(approved);
+        }
         const installed = new Gtk.Image({
             icon_name: 'object-select-symbolic', tooltip_text: 'Downloaded',
             halign: Gtk.Align.END, valign: Gtk.Align.START, margin_top: 8, margin_end: 8,
@@ -580,7 +608,8 @@ class WorkshopWindow {
         if (item.author)
             body.append(new Gtk.Label({ label: `By ${item.author}`, xalign: 0, ellipsize: Pango.EllipsizeMode.END }));
 
-        const tags = (item.tags ?? []).map(tag => tag.display_name).filter(Boolean);
+        const tags = (item.tags ?? []).filter(tag => tag.tag !== APPROVED_TAG)
+            .map(tag => tag.display_name).filter(Boolean);
         if (tags.length) {
             const label = new Gtk.Label({ label: tags.join(', '), wrap: true, xalign: 0 });
             label.add_css_class('dim-label');
@@ -590,6 +619,11 @@ class WorkshopWindow {
             body.append(new Gtk.Label({ label: item.short_description, wrap: true, xalign: 0 }));
 
         const metadata = new Adw.PreferencesGroup();
+        if (isApproved(item)) {
+            metadata.add(new Adw.ActionRow({
+                title: 'Approved', subtitle: 'Hand-picked by the Wallpaper Engine team',
+            }));
+        }
         if (Number(item.file_size) > 0) {
             metadata.add(new Adw.ActionRow({
                 title: 'Download Size', subtitle: GLib.format_size(Number(item.file_size)),
@@ -1044,11 +1078,16 @@ app.connect('startup', () => {
         button.workshop-card:focus-visible .workshop-caption {
             opacity: 1;
         }
-        .workshop-installed {
+        .workshop-installed, .workshop-approved {
             padding: 5px;
             border-radius: 999px;
             color: white;
             background: alpha(black, .72);
+        }
+        .workshop-approved {
+            padding: 4px 8px;
+            font-size: .85em;
+            font-weight: bold;
         }
     `);
     Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);

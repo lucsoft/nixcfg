@@ -17,6 +17,8 @@ Open **Wallpaper Workshop** from the app launcher or from the extension
 preferences. The native Adwaita viewer shows public video wallpapers in a
 scrolling mosaic with up to five columns, search, sorting and Steam tags. Open
 the filter sidebar to set a minimum star rating or browse the tag groups.
+Under **Curation**, filter by **Approved**, the Steam Workshop tag for
+wallpapers hand-picked by the Wallpaper Engine team.
 Search within larger groups. Each tag's menu has **Include**, **Exclude**,
 and **Remove Filter** for an active tag. Filters update the results as you
 select them.
