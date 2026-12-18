@@ -10,6 +10,7 @@ import Pango from 'gi://Pango';
 import Soup from 'gi://Soup?version=3.0';
 import Vte from 'gi://Vte?version=3.91';
 
+import { SteamDownloadProgress } from './steam-progress.js';
 import { APP_ID, PREVIEW_BUS, PREVIEW_SECONDS, itemDirectories, readProject, steamCmdDirectory } from './workshop.js';
 
 const COMMUNITY = 'https://steamcommunity.com';
@@ -23,6 +24,7 @@ const SORTS = [
 const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
 const STEAM_ACCOUNT = /^[A-Za-z0-9_]{3,64}$/;
 const APPROVED_TAG = 'Approved';
+const RESOLUTION_MINIMUMS = [0, 720, 768, 1080, 1440, 2160];
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
@@ -89,6 +91,15 @@ function previewUrl(url, width = 480) {
 
 function isApproved(item) {
     return item.tags?.some(tag => tag.tag === APPROVED_TAG) ?? false;
+}
+
+function resolutionShortEdge(tag) {
+    const dimensions = tag?.match(/(\d{3,5})\s*[x×]\s*(\d{3,5})$/i);
+    return dimensions ? Math.min(Number(dimensions[1]), Number(dimensions[2])) : 0;
+}
+
+function isResolutionTag(tag) {
+    return resolutionShortEdge(tag) > 0 || /(?:Standard Definition|^(?:Other|Dynamic) resolution)$/i.test(tag);
 }
 
 class WorkshopWindow {
@@ -172,7 +183,16 @@ class WorkshopWindow {
         this.settings = new Gio.Settings({ settings_schema: source.lookup('de.lucsoft.wpebg', false) });
         this.minRating = this.settings.get_uint('workshop-min-rating');
         const [include, exclude] = this.settings.get_value('workshop-tags').deep_unpack();
-        this.setTags(include, exclude);
+        const minResolution = this.settings.get_uint('workshop-min-resolution') ||
+            Math.max(0, ...include.map(resolutionShortEdge));
+        this.minResolution = RESOLUTION_MINIMUMS.findLast(value => value <= minResolution);
+        const includedTags = include.filter(tag => !isResolutionTag(tag));
+        const excludedTags = exclude.filter(tag => !isResolutionTag(tag));
+        if (includedTags.length !== include.length || excludedTags.length !== exclude.length) {
+            this.settings.set_uint('workshop-min-resolution', this.minResolution);
+            this.settings.set_value('workshop-tags', new GLib.Variant('(asas)', [includedTags, excludedTags]));
+        }
+        this.setTags(includedTags, excludedTags);
         const sortId = this.settings.get_string('workshop-sort');
         this.sort.selected = Math.max(0, SORTS.findIndex(({ id }) => id === sortId));
         this.session = new Soup.Session({ timeout: 15, user_agent: 'wpebg/0.1' });
@@ -249,10 +269,11 @@ class WorkshopWindow {
         const sort = SORTS[this.sort.selected];
         const tags = this.tags;
         const minRating = this.minRating;
+        const minResolution = this.minResolution;
         try {
             let items;
             let more;
-            // Ratings are supplied with each result. Skip empty filtered pages
+            // Ratings and resolutions are supplied with each result. Skip empty filtered pages
             // in small batches so sparse searches still have a continuation.
             for (let attempt = 0; ; attempt++) {
                 const bytes = await this.get(browseUrl(term, sort, page, tags), request);
@@ -262,6 +283,7 @@ class WorkshopWindow {
                 if (!this.filterSplit.sidebar && result.groups.length)
                     this.buildFilters(result.groups);
                 items = result.items.filter(item => (!minRating || item.star_rating >= minRating) &&
+                    (!minResolution || item.tags?.some(tag => resolutionShortEdge(tag.tag) >= minResolution)) &&
                     (first || !this.cards.has(item.publishedfileid)));
                 more = result.more;
                 if (items.length || !more || attempt === 3)
@@ -306,7 +328,8 @@ class WorkshopWindow {
     }
 
     buildFilters(groups) {
-        const available = groups.filter(group => group.name !== 'Type' && group.tags.some(tag => !tag.admin_only))
+        const available = groups.filter(group => !['Type', 'Resolution'].includes(group.name) &&
+            group.tags.some(tag => !tag.admin_only))
             .sort((a, b) => Number(b.name === 'Genre') - Number(a.name === 'Genre'));
         if (!available.length)
             return;
@@ -347,6 +370,15 @@ class WorkshopWindow {
         });
         ratings.add(rating);
         sections.append(ratings);
+        const resolutions = new Adw.PreferencesGroup({ title: 'Resolution' });
+        const resolution = new Adw.ComboRow({
+            title: 'Minimum resolution',
+            subtitle: 'Short edge in pixels',
+            selected: RESOLUTION_MINIMUMS.indexOf(this.minResolution),
+            model: Gtk.StringList.new(RESOLUTION_MINIMUMS.map(value => value ? String(value) + 'p' : 'Any')),
+        });
+        resolutions.add(resolution);
+        sections.append(resolutions);
         const rules = [];
         const actions = new Gio.SimpleActionGroup();
         const choose = new Gio.SimpleAction({ name: 'choose', parameter_type: new GLib.VariantType('(is)') });
@@ -450,7 +482,7 @@ class WorkshopWindow {
         }
         updateSuggestions();
         this.filterMenu.sensitive = true;
-        reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length || this.minRating);
+        reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length || this.minRating || this.minResolution);
 
         const saveFilters = () => {
             const include = rules.filter(({ state }) => state === 'include').map(({ tag }) => tag);
@@ -461,7 +493,7 @@ class WorkshopWindow {
                 exclude.push(APPROVED_TAG);
             this.settings.set_value('workshop-tags', new GLib.Variant('(asas)', [include, exclude]));
             this.setTags(include, exclude);
-            reset.sensitive = Boolean(include.length || exclude.length || this.minRating);
+            reset.sensitive = Boolean(include.length || exclude.length || this.minRating || this.minResolution);
             this.clearFilterReload();
             this.filterReload = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 220, () => {
                 this.filterReload = 0;
@@ -488,12 +520,18 @@ class WorkshopWindow {
             this.settings.set_uint('workshop-min-rating', this.minRating);
             saveFilters();
         });
+        resolution.connect('notify::selected', () => {
+            this.minResolution = RESOLUTION_MINIMUMS[resolution.selected];
+            this.settings.set_uint('workshop-min-resolution', this.minResolution);
+            saveFilters();
+        });
         reset.connect('clicked', () => {
             for (const rule of rules)
                 setState(rule, null);
             updateSuggestions();
             approval.selected = 0;
             rating.selected = 0;
+            resolution.selected = 0;
             saveFilters();
         });
     }
@@ -507,7 +545,7 @@ class WorkshopWindow {
 
     setTags(include, exclude) {
         this.tags = { include, exclude };
-        const count = include.length + exclude.length + Number(this.minRating > 0);
+        const count = include.length + exclude.length + Number(this.minRating > 0) + Number(this.minResolution > 0);
         this.filterMenu.label = count ? `Filters (${count})` : 'Filters';
     }
 
@@ -869,6 +907,7 @@ class WorkshopWindow {
 
     runDownload(item, account, dialog, toolbar, form) {
         const root = steamCmdDirectory;
+        const downloadProgress = new SteamDownloadProgress(root);
         const isolatedHome = GLib.build_filenamev([root, 'home']);
         if (GLib.mkdir_with_parents(isolatedHome, 0o700) < 0) {
             this.overlay.add_toast(new Adw.Toast({ title: 'Could not create the download folder' }));
@@ -905,6 +944,8 @@ class WorkshopWindow {
         let finished = false;
         let cancelling = false;
         let fraction = null;
+        let nativeWorkshopProgress = false;
+        let lastConsoleLine = '';
         let promptKey;
         let answeredKey;
         const pulse = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
@@ -912,12 +953,29 @@ class WorkshopWindow {
                 bar.pulse();
             return GLib.SOURCE_CONTINUE;
         });
-        const showProgress = value => {
+        const showProgress = (value, text = null) => {
             fraction = value;
+            bar.text = text;
             bar.show_text = value !== null;
             if (value !== null)
                 bar.fraction = value;
         };
+        const sample = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+            if (cancelling || prompt.visible)
+                return GLib.SOURCE_CONTINUE;
+            const estimate = downloadProgress.read();
+            if (estimate?.committing) {
+                status.label = 'Installing the downloaded wallpaper';
+                showProgress(1);
+            } else if (estimate && !nativeWorkshopProgress) {
+                const value = Math.min(estimate.done / estimate.total, 0.99);
+                const written = GLib.format_size(estimate.done);
+                const total = GLib.format_size(estimate.total);
+                status.label = 'Downloading wallpaper from Steam';
+                showProgress(value, `≈ ${Math.floor(value * 100)}% (${written} / ${total})`);
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
         terminal.connect('contents-changed', () => {
             if (finished || cancelling)
                 return;
@@ -946,8 +1004,12 @@ class WorkshopWindow {
                 secret.text = '';
                 prompt.visible = false;
             }
+            if (line === lastConsoleLine)
+                return;
+            lastConsoleLine = line;
             const percentage = line.match(/\[\s*(\d+(?:\.\d+)?)%\]|\bprogress:\s*(\d+(?:\.\d+)?)\s*%?/i);
             if (percentage) {
+                nativeWorkshopProgress ||= Boolean(percentage[2]);
                 status.label = percentage[1] ? 'Updating SteamCMD' : 'Downloading wallpaper';
                 showProgress(Math.min(1, Number(percentage[1] ?? percentage[2]) / 100));
             } else if (/\b(?:Downloading item|Starting Workshop download)\b/i.test(line)) {
@@ -997,6 +1059,7 @@ class WorkshopWindow {
                 return;
             finished = true;
             GLib.Source.remove(pulse);
+            GLib.Source.remove(sample);
             dialog.can_close = true;
             terminal.input_enabled = false;
             secret.text = '';
@@ -1030,9 +1093,11 @@ class WorkshopWindow {
         terminal.spawn_async(Vte.PtyFlags.DEFAULT, root,
             [STEAMCMD, '+force_install_dir', root, '+login', account,
                 '+workshop_download_item', APP_ID, item.publishedfileid, '+quit'],
-            environment, GLib.SpawnFlags.DEFAULT, null, -1, spawn, (_terminal, _pid, error) => {
+            environment, GLib.SpawnFlags.DEFAULT, null, -1, spawn, (_terminal, pid, error) => {
                 if (error)
                     finish('Could not start SteamCMD');
+                else
+                    downloadProgress.pid = pid;
             });
     }
 

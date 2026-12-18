@@ -16,7 +16,9 @@ process. Mutter can still cull the background behind windows.
 Open **Wallpaper Workshop** from the app launcher or from the extension
 preferences. The native Adwaita viewer shows public video wallpapers in a
 scrolling mosaic with up to five columns, search, sorting and Steam tags. Open
-the filter sidebar to set a minimum star rating or browse the tag groups.
+the filter sidebar to set a minimum star rating or resolution, or browse
+the tag groups. Minimum resolution uses the shorter edge of the tagged image
+dimensions, including portrait and ultrawide wallpapers.
 Under **Curation**, filter by **Approved**, the Steam Workshop tag for
 wallpapers hand-picked by the Wallpaper Engine team.
 Search within larger groups. Each tag's menu has **Include**, **Exclude**,
@@ -34,7 +36,9 @@ On x86-64,
 **Download** runs Valve's SteamCMD inside the viewer. Use the Steam account
 that owns Wallpaper Engine. The viewer shows password and Steam Guard
 prompts as native fields if SteamCMD requests them and displays the
-progress reported by SteamCMD. After a successful download, the next
+progress reported by SteamCMD. When SteamCMD only logs the staging
+total, the viewer estimates progress from the bytes SteamCMD writes.
+After a successful download, the next
 download starts with the same account. Use **Use Another Steam Account**
 in the Download menu to change it.
 The detailed console output is available under **SteamCMD Log**.

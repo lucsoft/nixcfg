@@ -46,7 +46,7 @@ stdenvNoCC.mkDerivation {
 
     dir=$out/share/gnome-shell/extensions/${uuid}
 
-    install -Dm644 metadata.json extension.js prefs.js workshop.js workshop-store.js -t $dir
+    install -Dm644 metadata.json extension.js prefs.js workshop.js workshop-store.js steam-progress.js -t $dir
     install -Dm644 de.lucsoft.wpebg.Workshop.desktop -t $out/share/applications
 
     install -Dm644 schemas/de.lucsoft.wpebg.gschema.xml \

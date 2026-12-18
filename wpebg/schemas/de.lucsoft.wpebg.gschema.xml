@@ -41,5 +41,10 @@
       <summary>Steam account name last used for a Workshop download</summary>
     </key>
 
+    <key name="workshop-min-resolution" type="u">
+      <default>0</default>
+      <summary>Minimum short edge in pixels, or zero for any resolution</summary>
+    </key>
+
   </schema>
 </schemalist>
