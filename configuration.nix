@@ -333,7 +333,7 @@ in
 
   services.xserver.xkb.layout = "de";
   services.xserver.xkb.variant = "mac";
-  console.keyMap = "mac-de-latin1";
+  console.keyMap = "de-latin1";
 
   # GNOME Web. Ardia is the browser here — see xdg.mimeApps in home.nix.
   environment.gnome.excludePackages = [ pkgs.epiphany ];
