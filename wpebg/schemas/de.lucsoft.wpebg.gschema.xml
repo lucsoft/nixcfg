@@ -25,5 +25,10 @@
       <summary>Workshop tags to include and exclude</summary>
     </key>
 
+    <key name="workshop-sort" type="s">
+      <default>'trend-30'</default>
+      <summary>Workshop sort mode and trending period</summary>
+    </key>
+
   </schema>
 </schemalist>

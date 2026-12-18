@@ -17,7 +17,10 @@ Open **Wallpaper Workshop** from the app launcher or from the extension
 preferences. The native Adwaita viewer shows public video wallpapers in a
 scrolling mosaic with search, sorting and filters supplied by Steam. Use
 **Include** and **Exclude** to specify which tags should appear in results.
-Applied filters are saved for the next launch.
+Open the filter sidebar to choose a category or search for genres to add.
+Filters update the results as you select them.
+Trending covers the past 30 days by default, with 7 days and 1 year
+available in the sort menu. The viewer remembers applied filters and sorting.
 Browsing requires an internet connection.
 
 Select a wallpaper to see its uncropped image and details. **Preview** plays

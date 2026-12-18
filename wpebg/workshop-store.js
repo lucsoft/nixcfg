@@ -11,7 +11,13 @@ import Vte from 'gi://Vte?version=3.91';
 import { APP_ID, itemDirectories, readProject, steamCmdDirectory } from './workshop.js';
 
 const COMMUNITY = 'https://steamcommunity.com';
-const SORTS = ['trend', 'mostrecent', 'toprated'];
+const SORTS = [
+    { id: 'trend-30', sort: 'trend', days: 30, label: 'Trending (30 days)' },
+    { id: 'trend-7', sort: 'trend', days: 7, label: 'Trending (7 days)' },
+    { id: 'trend-365', sort: 'trend', days: 365, label: 'Trending (1 year)' },
+    { id: 'mostrecent', sort: 'mostrecent', label: 'Most Recent' },
+    { id: 'toprated', sort: 'toprated', label: 'Top Rated' },
+];
 const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
 
@@ -31,14 +37,14 @@ const WorkshopPreview = GObject.registerClass(class WorkshopPreview extends Gtk.
     }
 });
 
-function browseUrl(term, sort, page, tags) {
+function browseUrl(term, { sort, days }, page, tags) {
     const required = ['Video', ...tags.include].map(tag =>
         '&requiredtags%5B%5D=' + GLib.Uri.escape_string(tag, null, false)).join('');
     const excluded = tags.exclude.map(tag =>
         '&excludedtags%5B%5D=' + GLib.Uri.escape_string(tag, null, false)).join('');
     return COMMUNITY + '/workshop/browse/?appid=' + APP_ID +
         '&section=readytouseitems&l=english' + required + excluded +
-        '&browsesort=' + sort + '&actualsort=' + sort + '&p=' + page +
+        '&browsesort=' + sort + '&actualsort=' + sort + '&p=' + page + (days ? '&days=' + days : '') +
         '&searchtext=' + GLib.Uri.escape_string(term, null, false);
 }
 
@@ -108,11 +114,10 @@ class WorkshopWindow {
             spacing: 12, margin_top: 12, margin_bottom: 12, margin_start: 16, margin_end: 16,
         });
         this.search = new Gtk.SearchEntry({ placeholder_text: 'Search video wallpapers', hexpand: true });
-        this.sort = Gtk.DropDown.new_from_strings(['Trending', 'Most Recent', 'Top Rated']);
+        this.sort = Gtk.DropDown.new_from_strings(SORTS.map(({ label }) => label));
         filters.append(this.search);
         filters.append(this.sort);
-        this.filterMenu = new Gtk.Button({ label: 'Filters', sensitive: false });
-        this.filterMenu.connect('clicked', () => this.filterDialog.present(this.window));
+        this.filterMenu = new Gtk.ToggleButton({ label: 'Filters', sensitive: false });
         filters.append(this.filterMenu);
         toolbar.add_top_bar(filters);
 
@@ -124,7 +129,13 @@ class WorkshopWindow {
         this.stack = new Gtk.Stack({ vexpand: true });
         this.stack.add_named(this.status, 'status');
         this.stack.add_named(this.spinner, 'loading');
-        toolbar.set_content(this.stack);
+        this.filterSplit = new Adw.OverlaySplitView({
+            content: this.stack, min_sidebar_width: 270, max_sidebar_width: 330,
+            sidebar_width_fraction: 0.33, show_sidebar: false,
+        });
+        this.filterSplit.bind_property('show-sidebar', this.filterMenu, 'active',
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE);
+        toolbar.set_content(this.filterSplit);
 
         this.mosaic = new Gtk.Box({
             homogeneous: true, spacing: 14, margin_top: 6,
@@ -146,13 +157,26 @@ class WorkshopWindow {
         this.settings = new Gio.Settings({ settings_schema: source.lookup('de.lucsoft.wpebg', false) });
         const [include, exclude] = this.settings.get_value('workshop-tags').deep_unpack();
         this.setTags(include, exclude);
+        const sortId = this.settings.get_string('workshop-sort');
+        this.sort.selected = Math.max(0, SORTS.findIndex(({ id }) => id === sortId));
         this.session = new Soup.Session({ timeout: 15, user_agent: 'wpebg/0.1' });
         this.cards = new Map();
         this.setColumns(3);
-        for (const [condition, columns] of [['max-width: 700px', 2], ['max-width: 470px', 1]]) {
+        this.filterSplit.connect('notify::show-sidebar', () => {
+            if (!this.filterSplit.collapsed)
+                this.setColumns(this.filterSplit.show_sidebar ? 2 : 3);
+        });
+        for (const [condition, columns] of [['max-width: 760px', 2], ['max-width: 470px', 1]]) {
             const breakpoint = new Adw.Breakpoint({ condition: Adw.BreakpointCondition.parse(condition) });
-            breakpoint.connect('apply', () => this.setColumns(columns));
-            breakpoint.connect('unapply', () => this.setColumns(3));
+            breakpoint.connect('apply', () => {
+                this.filterSplit.collapsed = true;
+                this.filterSplit.show_sidebar = false;
+                this.setColumns(columns);
+            });
+            breakpoint.connect('unapply', () => {
+                this.filterSplit.collapsed = false;
+                this.setColumns(this.filterSplit.show_sidebar ? 2 : 3);
+            });
             this.window.add_breakpoint(breakpoint);
         }
 
@@ -163,16 +187,20 @@ class WorkshopWindow {
         });
         this.window.connect('close-request', () => {
             this.request?.cancel();
+            this.clearFilterReload();
             this.settings.disconnect(changed);
             return false;
         });
         this.search.connect('search-changed', () => this.load(1));
-        this.sort.connect('notify::selected', () => this.load(1));
+        this.sort.connect('notify::selected', () => {
+            this.settings.set_string('workshop-sort', SORTS[this.sort.selected].id);
+            this.load(1);
+        });
         this.retry.connect('clicked', () => this.load(1));
         this.footer.connect('clicked', () => this.load(this.page + 1));
         this.scroller.vadjustment.connect('value-changed', () => {
             const scroll = this.scroller.vadjustment;
-            if (this.more && !this.loading && !this.pageFailed &&
+            if (this.more && !this.loading && !this.pageFailed && !this.filterReload &&
                 scroll.upper - scroll.value - scroll.page_size < 500)
                 this.load(this.page + 1);
         });
@@ -191,6 +219,7 @@ class WorkshopWindow {
     async load(page) {
         const first = page === 1;
         if (first) {
+            this.clearFilterReload();
             this.request?.cancel();
             this.request = new Gio.Cancellable();
             this.stack.visible_child_name = 'loading';
@@ -209,7 +238,7 @@ class WorkshopWindow {
             if (request.is_cancelled())
                 return;
             const { items, more, groups } = browseResults(new TextDecoder().decode(bytes.get_data()));
-            if (!this.filterDialog && groups.length)
+            if (!this.filterSplit.sidebar && groups.length)
                 this.buildFilters(groups);
             if (first) {
                 for (const { button } of this.cards.values())
@@ -253,82 +282,187 @@ class WorkshopWindow {
         if (!available.length)
             return;
 
-        const dialog = new Adw.Dialog({ title: 'Workshop Filters', content_width: 590, content_height: 550 });
-        const toolbar = new Adw.ToolbarView();
-        toolbar.add_top_bar(new Adw.HeaderBar());
-        dialog.set_child(toolbar);
+        const sidebar = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
+        this.filterSplit.sidebar = sidebar;
 
-        const categories = Gtk.DropDown.new_from_strings(available.map(group => group.name));
-        categories.halign = Gtk.Align.START;
-        categories.margin_start = categories.margin_end = 20;
-        categories.margin_top = categories.margin_bottom = 10;
-        toolbar.add_top_bar(categories);
+        const title = new Gtk.Label({ label: 'Workshop Filters', xalign: 0, hexpand: true });
+        title.add_css_class('heading');
+        const reset = new Gtk.Button({ label: 'Reset' });
+        reset.add_css_class('flat');
+        const header = new Gtk.Box({
+            margin_start: 14, margin_end: 10, margin_top: 8, spacing: 4,
+        });
+        header.append(title);
+        header.append(reset);
+        sidebar.append(header);
 
-        const filters = new Gtk.Stack();
-        toolbar.set_content(filters);
+        const categories = new Adw.WrapBox({
+            child_spacing: 5, line_spacing: 5, margin_start: 12, margin_end: 12,
+        });
+        sidebar.append(categories);
+
+        const includeMode = new Gtk.ToggleButton({ label: 'Include', active: true });
+        const excludeMode = new Gtk.ToggleButton({ label: 'Exclude', group: includeMode });
+        const modes = new Gtk.Box({ halign: Gtk.Align.START, margin_start: 12 });
+        modes.add_css_class('linked');
+        modes.append(includeMode);
+        modes.append(excludeMode);
+        sidebar.append(modes);
+
+        const filters = new Gtk.Stack({ vhomogeneous: false, vexpand: true });
+        sidebar.append(filters);
         const rules = [];
-        const options = Gtk.StringList.new(['Any', 'Include', 'Exclude']);
+        const setState = (rule, state) => {
+            rule.state = state;
+            rule.button.active = state !== null;
+            rule.icon.visible = state !== null;
+            rule.icon.icon_name = state === 'exclude' ? 'list-remove-symbolic' : 'object-select-symbolic';
+            rule.button.remove_css_class('suggested-action');
+            rule.button.remove_css_class('workshop-excluded');
+            if (state)
+                rule.button.add_css_class(state === 'include' ? 'suggested-action' : 'workshop-excluded');
+            rule.button.tooltip_text = state === 'include'
+                ? `Included: ${rule.label}`
+                : state === 'exclude' ? `Excluded: ${rule.label}` : rule.label;
+            if (rule.searchable)
+                rule.button.get_parent().visible = state !== null;
+        };
+
+        const createChips = () => {
+            const chips = new Gtk.FlowBox({
+                selection_mode: Gtk.SelectionMode.NONE, valign: Gtk.Align.START,
+                column_spacing: 6, row_spacing: 6, min_children_per_line: 1, max_children_per_line: 8,
+            });
+            chips.add_css_class('workshop-tags');
+            return chips;
+        };
+        const refreshSuggestions = [];
+        const categoryButtons = [];
         for (const [index, group] of available.entries()) {
-            const section = new Adw.PreferencesGroup({
-                margin_start: 20, margin_end: 20, margin_top: 4, margin_bottom: 16,
+            const category = new Gtk.ToggleButton({ label: group.name });
+            if (categoryButtons.length)
+                category.group = categoryButtons[0];
+            category.add_css_class('workshop-category');
+            category.connect('toggled', () => {
+                if (category.active)
+                    filters.visible_child_name = String(index);
             });
-            filters.add_named(new Gtk.ScrolledWindow({
-                hscrollbar_policy: Gtk.PolicyType.NEVER, child: section,
-            }), String(index));
-            const choices = group.tags.filter(tag => !tag.admin_only).map(tag => {
-                const choice = new Adw.ComboRow({ title: tag.display_name, model: options });
-                choice.selected = this.tags.include.includes(tag.name) ? 1 :
-                    this.tags.exclude.includes(tag.name) ? 2 : 0;
-                section.add(choice);
-                rules.push({ tag: tag.name, choice });
-                return choice;
+            categoryButtons.push(category);
+            categories.append(category);
+            const searchable = group.name === 'Genre';
+            const chips = createChips();
+            const panel = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+                margin_start: 12, margin_end: 12, margin_top: 2, margin_bottom: 12,
             });
-            // Steam allows one included value in these groups, such as Resolution.
-            if (group.htmlelement === 'select') {
-                for (const choice of choices) {
-                    choice.connect('notify::selected', () => {
-                        if (choice.selected !== 1)
-                            return;
-                        for (const other of choices) {
-                            if (other !== choice && other.selected === 1)
-                                other.selected = 0;
+            filters.add_titled(new Gtk.ScrolledWindow({
+                hscrollbar_policy: Gtk.PolicyType.NEVER, child: panel,
+            }), String(index), group.name);
+            panel.append(chips);
+            const groupRules = [];
+            for (const tag of group.tags.filter(tag => !tag.admin_only)) {
+                const label = tag.display_name;
+                const icon = new Gtk.Image();
+                const caption = new Gtk.Box({ spacing: 4, halign: Gtk.Align.CENTER });
+                caption.append(icon);
+                caption.append(new Gtk.Label({ label, ellipsize: Pango.EllipsizeMode.END }));
+                if (searchable)
+                    caption.append(new Gtk.Image({ icon_name: 'window-close-symbolic' }));
+                const button = new Gtk.ToggleButton({ child: caption });
+                button.add_css_class('workshop-tag');
+                const rule = { tag: tag.name, label, button, icon, searchable };
+                groupRules.push(rule);
+                rules.push(rule);
+                chips.append(button);
+                button.connect('clicked', () => {
+                    const mode = excludeMode.active ? 'exclude' : 'include';
+                    const next = searchable || rule.state === mode ? null : mode;
+                    if (next === 'include' && group.htmlelement === 'select') {
+                        for (const other of groupRules) {
+                            if (other !== rule && other.state === 'include')
+                                setState(other, null);
                         }
+                    }
+                    setState(rule, next);
+                    for (const refresh of refreshSuggestions)
+                        refresh();
+                    saveFilters();
+                });
+            }
+
+            if (searchable) {
+                const search = new Gtk.SearchEntry({ placeholder_text: 'Add a genre' });
+                panel.prepend(search);
+                const suggestions = createChips();
+                panel.append(suggestions);
+                const choices = groupRules.map(rule => {
+                    const button = new Gtk.Button({ label: rule.label });
+                    button.add_css_class('workshop-tag');
+                    suggestions.append(button);
+                    button.connect('clicked', () => {
+                        setState(rule, excludeMode.active ? 'exclude' : 'include');
+                        refresh();
+                        saveFilters();
+                        search.grab_focus();
                     });
-                }
+                    return { rule, button };
+                });
+                const refresh = () => {
+                    const query = search.text.trim().toLocaleLowerCase();
+                    let shown = 0;
+                    for (const { rule, button } of choices) {
+                        const matches = !rule.state && rule.label.toLocaleLowerCase().includes(query);
+                        button.get_parent().visible = matches && shown++ < 8;
+                    }
+                    chips.visible = groupRules.some(rule => rule.state !== null);
+                };
+                refreshSuggestions.push(refresh);
+                search.connect('search-changed', refresh);
+                search.connect('activate', () => {
+                    refresh();
+                    choices.find(({ button }) => button.get_parent().visible)?.button.emit('clicked');
+                });
             }
         }
-        categories.connect('notify::selected', () => {
-            filters.visible_child_name = String(categories.selected);
-        });
         const genre = available.findIndex(group => group.name === 'Genre');
-        categories.selected = Math.max(0, genre);
-
-        const controls = new Gtk.Box({
-            spacing: 8, halign: Gtk.Align.END,
-            margin_start: 20, margin_end: 20, margin_top: 10, margin_bottom: 12,
-        });
-        const reset = new Gtk.Button({ label: 'Reset' });
-        const apply = new Gtk.Button({ label: 'Apply Filters' });
-        apply.add_css_class('suggested-action');
-        controls.append(reset);
-        controls.append(apply);
-        toolbar.add_bottom_bar(controls);
-        this.filterDialog = dialog;
+        categoryButtons[Math.max(0, genre)].active = true;
+        for (const rule of rules) {
+            const state = this.tags.include.includes(rule.tag) ? 'include' :
+                this.tags.exclude.includes(rule.tag) ? 'exclude' : null;
+            setState(rule, state);
+        }
+        for (const refresh of refreshSuggestions)
+            refresh();
         this.filterMenu.sensitive = true;
-        const applyFilters = () => {
-            const include = rules.filter(({ choice }) => choice.selected === 1).map(({ tag }) => tag);
-            const exclude = rules.filter(({ choice }) => choice.selected === 2).map(({ tag }) => tag);
+        reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length);
+
+        const saveFilters = () => {
+            const include = rules.filter(({ state }) => state === 'include').map(({ tag }) => tag);
+            const exclude = rules.filter(({ state }) => state === 'exclude').map(({ tag }) => tag);
             this.settings.set_value('workshop-tags', new GLib.Variant('(asas)', [include, exclude]));
             this.setTags(include, exclude);
-            dialog.close();
-            this.load(1);
+            reset.sensitive = Boolean(include.length || exclude.length);
+            this.clearFilterReload();
+            this.filterReload = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 220, () => {
+                this.filterReload = 0;
+                this.load(1);
+                return GLib.SOURCE_REMOVE;
+            });
         };
-        apply.connect('clicked', applyFilters);
         reset.connect('clicked', () => {
-            for (const { choice } of rules)
-                choice.selected = 0;
-            applyFilters();
+            for (const rule of rules)
+                setState(rule, null);
+            for (const refresh of refreshSuggestions)
+                refresh();
+            saveFilters();
         });
+    }
+
+    clearFilterReload() {
+        if (this.filterReload) {
+            GLib.Source.remove(this.filterReload);
+            this.filterReload = 0;
+        }
     }
 
     setTags(include, exclude) {
@@ -718,9 +852,24 @@ app.connect('startup', () => {
         button.workshop-card:active {
             background: color-mix(in srgb, var(--card-bg-color), var(--accent-bg-color) 24%);
         }
-        .workshop-cover { border-radius: 12px 12px 0 0; }
+        .workshop-tags > flowboxchild { padding: 0; }
+        button.workshop-category {
+            min-height: 25px;
+            padding: 1px 8px;
+        }
+        button.workshop-tag {
+            min-height: 26px;
+            padding: 1px 9px;
+            border-radius: 999px;
+        }
+        button.workshop-excluded:checked {
+            color: var(--error-color);
+            background: color-mix(in srgb, var(--error-color), var(--card-bg-color) 85%);
+        }
+        .workshop-cover { border-radius: 12px; }
         .workshop-caption {
             padding: 12px 12px 8px;
+            border-radius: 0 0 12px 12px;
             color: white;
             background: linear-gradient(transparent, alpha(black, .84));
             opacity: 0;
