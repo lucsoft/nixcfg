@@ -109,6 +109,8 @@ typedef struct
   PFNGLWAITSEMAPHOREEXTPROC waitSemaphore;
   PFNEGLCREATEIMAGEKHRPROC createImage;
   PFNEGLDESTROYIMAGEKHRPROC destroyImage;
+  PFNGLGETUNSIGNEDBYTEVEXTPROC getUnsignedBytev;
+  PFNGLGETUNSIGNEDBYTEI_VEXTPROC getUnsignedBytei_v;
 } Gl;
 
 static Gl gl;
@@ -198,6 +200,8 @@ load_gl (void)
   LOAD (waitSemaphore, "glWaitSemaphoreEXT");
   LOAD (createImage, "eglCreateImageKHR");
   LOAD (destroyImage, "eglDestroyImageKHR");
+  LOAD (getUnsignedBytev, "glGetUnsignedBytevEXT");
+  LOAD (getUnsignedBytei_v, "glGetUnsignedBytei_vEXT");
 
 #undef LOAD
 
@@ -621,6 +625,47 @@ fail (WpeBgStream *self,
   g_signal_emit (self, signals[SIGNAL_ERROR], 0, copy);
 }
 
+static char *
+hex (const guint8 *bytes)
+{
+  GString *string = g_string_sized_new (GL_UUID_SIZE_EXT * 2);
+
+  for (int i = 0; i < GL_UUID_SIZE_EXT; i++)
+    g_string_append_printf (string, "%02x", bytes[i]);
+
+  return g_string_free (string, FALSE);
+}
+
+/* The renderer picks a GPU of its own (the low-power one, given the
+ * choice), and memory from another GPU than the Shell's cannot be
+ * imported. Its Plasma presenter takes the device to use from these. */
+static void
+set_device (GSubprocessLauncher *launcher)
+{
+  guint8 device[GL_UUID_SIZE_EXT] = { 0 };
+  guint8 driver[GL_UUID_SIZE_EXT] = { 0 };
+  g_autofree char *device_hex = NULL;
+  g_autofree char *driver_hex = NULL;
+
+  if (eglGetCurrentContext () == EGL_NO_CONTEXT)
+    {
+      g_warning ("wpebg: no GL context to name the GPU; the renderer picks one itself");
+      return;
+    }
+
+  while (gl.getError () != GL_NO_ERROR)
+    ;
+  gl.getUnsignedBytei_v (GL_DEVICE_UUID_EXT, 0, device);
+  gl.getUnsignedBytev (GL_DRIVER_UUID_EXT, driver);
+  if (gl.getError () != GL_NO_ERROR)
+    return;
+
+  device_hex = hex (device);
+  driver_hex = hex (driver);
+  g_subprocess_launcher_setenv (launcher, "SKWD_PAPER_PLASMA_DEVICE_UUID", device_hex, TRUE);
+  g_subprocess_launcher_setenv (launcher, "SKWD_PAPER_PLASMA_DRIVER_UUID", driver_hex, TRUE);
+}
+
 gboolean
 wpebg_stream_start (WpeBgStream        *self,
                     const char * const *argv,
@@ -661,6 +706,7 @@ wpebg_stream_start (WpeBgStream        *self,
         g_subprocess_launcher_setenv (launcher, pair[0], pair[1], TRUE);
     }
   g_subprocess_launcher_setenv (launcher, "SKWD_PAPER_PLASMA_GPU_STREAM", "1", TRUE);
+  set_device (launcher);
   g_subprocess_launcher_take_fd (launcher, sockets[1], 3);
 
   self->process = g_subprocess_launcher_spawnv (launcher, argv, error);
