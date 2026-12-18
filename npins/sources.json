@@ -16,20 +16,6 @@
       "url": "https://api.github.com/repos/ardia-browser/ardia/tarball/refs/tags/v0.2.51",
       "hash": "sha256-hDhE/Vz8uvtSXzRG4rAfd/pkQUECHrDgHs5z6hteBAM="
     },
-    "claude-desktop": {
-      "type": "Git",
-      "repository": {
-        "type": "GitHub",
-        "owner": "minegameYTB",
-        "repo": "nixpkgs"
-      },
-      "branch": "add/claude-desktop",
-      "submodules": false,
-      "revision": "7bcfaba46092f932ecb07cc968020939ad0d3d9e",
-      "url": "https://github.com/minegameYTB/nixpkgs/archive/7bcfaba46092f932ecb07cc968020939ad0d3d9e.tar.gz",
-      "hash": "sha256-l7mdr9CZXyNMtBJiPFq9hCVkxHzZnImhyo+fYvx5FjI=",
-      "frozen": true
-    },
     "gnome-rounded-blur": {
       "type": "GitRelease",
       "repository": {
@@ -46,19 +32,6 @@
       "url": "https://api.github.com/repos/kancko/gnome-rounded-blur/tarball/refs/tags/v1.0.2",
       "hash": "sha256-2zRQnORmVQMuubLOZ+0mHDQhDoc7V/+2JM3gmYPia2s="
     },
-    "helium": {
-      "type": "Git",
-      "repository": {
-        "type": "GitHub",
-        "owner": "oxcl",
-        "repo": "nix-flake-helium-browser"
-      },
-      "branch": "main",
-      "submodules": false,
-      "revision": "8d7d83c3a3f3ba0b810a211f33664d6e49f4d412",
-      "url": "https://github.com/oxcl/nix-flake-helium-browser/archive/8d7d83c3a3f3ba0b810a211f33664d6e49f4d412.tar.gz",
-      "hash": "sha256-2NkKnliVpp60sgF4/u5adZOU20A3Jfz0x4WuoxfxR7w="
-    },
     "home-manager": {
       "type": "Git",
       "repository": {
@@ -66,43 +39,30 @@
         "owner": "nix-community",
         "repo": "home-manager"
       },
-      "branch": "release-26.05",
+      "branch": "release-26.11",
       "submodules": false,
-      "revision": "8427ce843886296bcba163ed3c6ed4368a676362",
-      "url": "https://github.com/nix-community/home-manager/archive/8427ce843886296bcba163ed3c6ed4368a676362.tar.gz",
-      "hash": "sha256-x/SIRUpSU0EhjeubHPUexVVUCHiPXn2sgLF+W106x8M="
-    },
-    "markview": {
-      "type": "GitRelease",
-      "repository": {
-        "type": "GitHub",
-        "owner": "V8V88V8V88",
-        "repo": "MarkView"
-      },
-      "pre_releases": true,
-      "version_upper_bound": null,
-      "release_prefix": null,
-      "submodules": false,
-      "version": "v2.2.0",
-      "revision": "e70afb14fe814432be5e53b51c71cec4ab1aea4b",
-      "url": "https://api.github.com/repos/V8V88V8V88/MarkView/tarball/refs/tags/v2.2.0",
-      "hash": "sha256-wIk7UeiAMQgBts6q6rhpkWkUZcM+XQ9ubXzmuJ9lSjM="
+      "revision": "3be7d9ff828ecc71ea5f1228ccaa235e59c510a0",
+      "url": "https://github.com/nix-community/home-manager/archive/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0.tar.gz",
+      "hash": "sha256-zybrwawu3muLEEEariE7Jb8cQQV/UyjmL5q3OzTJVmU="
     },
     "nixpkgs": {
       "type": "Channel",
-      "name": "nixos-26.05",
-      "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15995.30b364446a7a/nixexprs.tar.xz",
-      "hash": "sha256-Gv9NjpST8mwsa52S0feJQW3beObVV/juYfvHy63J7t8="
+      "name": "nixos-26.11",
+      "artifact": "nixexprs.tar.xz",
+      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.2553.58ac2f0e900f/nixexprs.tar.xz",
+      "hash": "sha256-5iNoC53gzONtiKbsxHUvdIbzsE0UNRlivtGxvkfwNRM="
     },
     "nixpkgs-unstable": {
       "type": "Channel",
       "name": "nixos-unstable",
+      "artifact": "nixexprs.tar.xz",
       "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1142255.39b5f66b5e5b/nixexprs.tar.xz",
       "hash": "sha256-zsKOzohNknKI3FfrbWAdSFvq2di/VyGUHtca4IMzQO8="
     },
     "rex": {
-      "type": "Tarball",
+      "type": "Url",
       "url": "https://pkgs.superlogical.com/rex/nix/snapshot.tar.gz",
+      "unpack": true,
       "hash": "sha256-n2DgHKRAXMZrv/9Alkr9KJEZ20bt1QMLQyi6uQYPfJE="
     },
     "steamos-manager": {
@@ -122,10 +82,11 @@
       "hash": "sha256-NVbYXZOd7+cUf0wDqptoHUBzHN/ukctcltir2axvAJo="
     },
     "the-knife": {
-      "type": "Tarball",
+      "type": "Url",
       "url": "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz",
+      "unpack": true,
       "hash": "sha256-NflJInFnuTrpwtHxhTjFOw9cfHKn7Ywuk1nv2wCcZUE="
     }
   },
-  "version": 7
+  "version": 8
 }
