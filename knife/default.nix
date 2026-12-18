@@ -1,23 +1,21 @@
-{ lib, stdenv, fetchurl, autoPatchelfHook, makeWrapper, copyDesktopItems
+{ lib, stdenv, src, autoPatchelfHook, makeWrapper, copyDesktopItems
 , makeDesktopItem, libxkbcommon, libxcb, libx11, libdrm, libgbm, libglvnd
 , vulkan-loader, wayland, libpulseaudio, alsa-lib, xdg-utils }:
 
-# The Knife ships as a single prebuilt binary that only links libc and
-# libm; graphics, input and audio libraries are all dlopened, hence
-# runtimeDependencies. The URL always serves the newest preview, so the
-# hash breaks on every release; the version is whatever channels.json in
-# the same folder says.
-stdenv.mkDerivation rec {
+# The preview URL stays the same across releases. Use the npins hash as
+# the version identifier so every update also changes the package version.
+stdenv.mkDerivation {
   pname = "the-knife";
-  version = "0.2.22";
-
-  src = fetchurl {
-    url = "https://file.paperclover.net/shr/the-knife/the-knife-x86_64-linux.tar.xz";
-    hash = "sha256-wtkdIEcJvWLDSESSm7NMs7NCI0LHHv7aP875HKhRPxM=";
-  };
+  version = "preview-${builtins.substring 0 12 (builtins.convertHash {
+    hash = src.hash;
+    hashAlgo = "sha256";
+    toHashFormat = "base16";
+  })}";
+  src = src.outPath;
 
   nativeBuildInputs = [ autoPatchelfHook makeWrapper copyDesktopItems ];
 
+  # The binaries load graphics, input and audio libraries at runtime.
   runtimeDependencies = [
     libxkbcommon libxcb libx11 libdrm libgbm libglvnd vulkan-loader wayland
     libpulseaudio alsa-lib
@@ -28,6 +26,7 @@ stdenv.mkDerivation rec {
   installPhase = ''
     runHook preInstall
     install -Dm755 knife $out/libexec/knife
+    install -Dm755 knife-helper $out/libexec/knife-helper
     install -Dm644 knife.png \
       $out/share/icons/hicolor/1024x1024/apps/net.paperclover.knife.png
     makeWrapper $out/libexec/knife $out/bin/knife \
