@@ -47,6 +47,22 @@ content.add_script(new WebKit.UserScript(`
             'wallpaperRegisterMediaPlaybackListener', 'wallpaperRegisterMediaTimelineListener',
             'wallpaperRequestRandomFileForProperty'])
             window[name] = () => {};
+        // System Animator pages build file:/// URLs from their own location;
+        // point those back at the item.
+        // Wrapped right after the script defining it ran, before it is used.
+        document.addEventListener('load', function wrap() {
+            const toFileProtocol = window.toFileProtocol;
+            if (typeof toFileProtocol !== 'function')
+                return;
+            document.removeEventListener('load', wrap, true);
+            window.toFileProtocol = url => {
+                const path = decodeURIComponent(url);
+                if (!path.startsWith('${SCHEME}:'))
+                    return toFileProtocol(url);
+                return encodeURI(path.replace(/\\\\/g, '/').replace(/^${SCHEME}:\\/+item\\/*/, '${SCHEME}://item/'))
+                    .replace(/\\(/g, '%28').replace(/\\)/g, '%29');
+            };
+        }, true);
         window.addEventListener('load', () => setTimeout(() => {
             const listener = window.wallpaperPropertyListener;
             listener?.applyUserProperties?.(properties);
