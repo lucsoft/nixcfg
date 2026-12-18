@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Workshop
+Comment=Browse Wallpaper Engine videos from Steam Workshop
+Exec=wpebg-workshop
+Icon=preferences-desktop-wallpaper
+Categories=Settings;DesktopSettings;
+Terminal=false
+StartupNotify=true

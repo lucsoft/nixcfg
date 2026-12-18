@@ -56,7 +56,7 @@ stdenv.mkDerivation {
     gobject-introspection
   ];
 
-  # mutter and what its .pc files pull in, as in shaderbg/lib.
+  # Mutter and the dependencies declared in its pkg-config files.
   buildInputs = [
     mutter
     gst_all_1.gstreamer

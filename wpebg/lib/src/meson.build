@@ -20,8 +20,7 @@ wpebg_lib = shared_library(
 )
 
 # Clutter-51.gir and Cogl-51.gir live in mutter's own private directory, not
-# on the default search path, so the scanner is pointed at it — see
-# shaderbg/lib for what happens without it.
+# on the default search path, so point the scanner at that directory.
 mutter_girdir = libmutter_dep.get_variable(pkgconfig: 'girdir')
 
 wpebg_gir = gnome.generate_gir(

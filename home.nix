@@ -28,9 +28,6 @@ let
     src = sources.gnome-rounded-blur;
   };
 
-  # Its own effect is native too, and extension.js asks for `gi://ShaderBg`.
-  shaderbg = pkgs.callPackage ./shaderbg { };
-
   # Wallpaper Engine video wallpapers, decoded in the Shell; `gi://WpeBg`.
   wpebg = pkgs.callPackage ./wpebg { };
 
@@ -248,14 +245,7 @@ in
 
       { package = pkgs.gnomeExtensions.dash-to-dock; }
 
-      # A fragment shader as the desktop background, one per day out of
-      # shaderbg/sources.nix. Local rather than from e.g.o because the only
-      # GLSL wallpaper extension there stops at Shell 49.
-      { package = shaderbg; }
-
-      # A Wallpaper Engine video from the Steam Workshop. Its effect goes in
-      # front of shaderbg's and steps aside while no item is chosen, so the
-      # shader is what shows then.
+      # A Wallpaper Engine video from the Steam Workshop.
       { package = wpebg; }
 
       { package = pkgs.gnomeExtensions.user-stylesheet-font; }
@@ -265,14 +255,13 @@ in
     ];
   };
 
-  # How the Shell is told where the Blur, ShaderBg and WpeBg typelibs are.
+  # How the Shell is told where the Blur and WpeBg typelibs are.
   # gnome-shell is a systemd user unit, so environment.d reaches it, and its
-  # wrapper prepends its own typelib path rather than replacing this one. All
-  # three extensions import their library when they are enabled, so this only
+  # wrapper prepends its own typelib path rather than replacing this one. Both
+  # extensions import their library when they are enabled, so this only
   # takes effect after a logout.
   systemd.user.sessionVariables.GI_TYPELIB_PATH = lib.concatStringsSep ":" [
     "${rounded-blur}/lib/girepository-1.0"
-    "${shaderbg.girLib}/lib/girepository-1.0"
     "${wpebg.girLib}/lib/girepository-1.0"
   ];
 

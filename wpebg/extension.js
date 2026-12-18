@@ -36,9 +36,8 @@ export default class WpeBgExtension extends Extension {
         this._sessionId = Main.sessionMode.connect(
             'updated', () => this._updatePaused());
 
-        // The same factory hook as shaderbg, for the same reason: the overview
-        // builds a background per workspace, and patching the one place they
-        // are all made from catches the ones made later too.
+        // Hook background creation so the video also reaches workspace
+        // backgrounds created later by the overview.
         const self = this;
         this._origCreateActor = Background.BackgroundManager.prototype._createBackgroundActor;
         this._patchedCreateActor = function () {
@@ -111,25 +110,7 @@ export default class WpeBgExtension extends Extension {
 
         const effect = WpeBg.Effect.new(this._player);
 
-        // First in the chain, ahead of anything already on the actor. A
-        // ClutterEffect that draws without chaining up hides every effect after
-        // it, so whichever comes first owns the picture. shaderbg's effect never
-        // chains up; this one does whenever there is no frame yet, so with both
-        // enabled the shader shows until the video starts, and after the video
-        // is switched off. Clutter appends and has no insert, hence taking the
-        // others off and putting them back behind it.
-        const others = actor.get_effects();
-        for (const other of others)
-            actor.remove_effect(other);
         actor.add_effect_with_name(EFFECT_NAME, effect);
-        for (const other of others) {
-            const name = other.get_name();
-            if (name)
-                actor.add_effect_with_name(name, other);
-            else
-                actor.add_effect(other);
-        }
-
         this._freeze(actor, effect);
 
         this._actors.set(actor, actor.connect('destroy', () => {

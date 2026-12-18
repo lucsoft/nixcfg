@@ -5,7 +5,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-const APP_ID = '431960';
+export const APP_ID = '431960';
 
 function readText(path) {
     try {
@@ -25,15 +25,18 @@ function steamLibraries() {
     const roots = [
         GLib.build_filenamev([GLib.get_user_data_dir(), 'Steam']),
         GLib.build_filenamev([GLib.get_home_dir(), '.steam', 'steam']),
+        GLib.build_filenamev([GLib.get_home_dir(), '.var', 'app', 'com.valvesoftware.Steam', 'data', 'Steam']),
     ];
 
     const libraries = new Set();
     for (const root of roots) {
+        if (GLib.file_test(GLib.build_filenamev([root, 'steamapps']), GLib.FileTest.IS_DIR))
+            libraries.add(root);
+
         const vdf = readText(GLib.build_filenamev([root, 'steamapps', 'libraryfolders.vdf']));
         if (vdf === null)
             continue;
 
-        libraries.add(root);
         for (const match of vdf.matchAll(/"path"\s+"([^"]+)"/g))
             libraries.add(match[1].replace(/\\\\/g, '\\'));
     }
@@ -42,12 +45,14 @@ function steamLibraries() {
 
 // Subscribed Workshop items, plus the projects Wallpaper Engine itself ships
 // and the ones made in its editor, if the app is installed.
-export function itemDirectories() {
+export function itemDirectories({ workshopOnly = false } = {}) {
     const parents = [];
     for (const library of steamLibraries()) {
         parents.push(GLib.build_filenamev([library, 'steamapps', 'workshop', 'content', APP_ID]));
-        for (const kind of ['defaultprojects', 'myprojects'])
-            parents.push(GLib.build_filenamev([library, 'steamapps', 'common', 'wallpaper_engine', 'projects', kind]));
+        if (!workshopOnly) {
+            for (const kind of ['defaultprojects', 'myprojects'])
+                parents.push(GLib.build_filenamev([library, 'steamapps', 'common', 'wallpaper_engine', 'projects', kind]));
+        }
     }
 
     const dirs = [];
@@ -102,6 +107,8 @@ export function readProject(dir) {
     } catch {
         return null;
     }
+    if (json === null || typeof json !== 'object')
+        return null;
 
     const type = String(json.type ?? 'unknown').toLowerCase();
     const file = inside(dir, json.file);

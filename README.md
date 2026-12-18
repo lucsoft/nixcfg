@@ -28,7 +28,6 @@ repo configures graphics — there is no proprietary driver to pull in.
 | `configuration.nix` | the machine: boot, GNOME, pipewire, Steam, user account |
 | `hardware-configuration.nix` | generated hardware scan (filesystems, kernel modules) |
 | `power.nix` | suspend/resume workarounds — transitional, see the file |
-| `shaderbg/` | GNOME Shell extension — a GLSL shader as the desktop background |
 | `wpebg/` | GNOME Shell extension — a Wallpaper Engine video as the desktop background |
 | `epic-games-launcher/` | Epic Games Launcher, taken from an open nixpkgs PR until it lands |
 | `ardia/` | the Ardia browser, wrapped from its nightly AppImage |

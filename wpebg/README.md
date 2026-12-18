@@ -8,12 +8,21 @@ a Steam Workshop item of app 431960 — as the desktop background.
 Wallpaper Engine has no Linux build, and the Linux reimplementations do not
 reach a GNOME desktop: linux-wallpaperengine draws through `wlr-layer-shell`,
 which Mutter does not implement, and the KDE plugin is a Plasma wallpaper
-plugin. The way in is the one shaderbg already uses — an effect on
-`Meta.BackgroundActor`, inside the compositor process, which is not a client
-and needs no protocol. See `shaderbg/README.md` for why it is an effect and
-not a replacement actor: Mutter still culls the background behind windows.
+plugin. wpebg adds an effect to `Meta.BackgroundActor` inside the compositor
+process. Mutter can still cull the background behind windows.
 
 ## Where items come from
+
+Open **Wallpaper Workshop** from the app launcher or from the extension
+preferences. The native Adwaita viewer shows public video wallpapers in a
+scrolling mosaic with search, sorting and filters supplied by Steam. Use
+**Include** and **Exclude** to specify which tags should appear in results.
+Browsing requires an internet connection.
+
+Select a wallpaper to see its preview and details. Use **View on Steam
+Workshop** there to subscribe. After Steam finishes downloading, return
+to the viewer or use **Refresh downloaded wallpapers** in the header.
+**Set as Wallpaper** in the details applies the downloaded video.
 
 Workshop items need a Steam account that owns Wallpaper Engine; Steam itself
 downloads them into
@@ -55,13 +64,6 @@ compositor must not spend frozen.
 Fit is cover: the video is scaled until it fills the screen, the overhang
 cropped evenly. Audio is never decoded.
 
-## Living next to shaderbg
-
-Both hang an effect on the same actors, and an effect that draws without
-chaining up hides everything after it. wpebg puts its effect first and chains
-up whenever it has no frame — no item chosen, or the first frame not decoded
-yet — so the shader shows then.
-
 ## Pausing
 
 Per screen, a fullscreen window freezes that screen's copy. The decoder
@@ -69,12 +71,11 @@ pauses once every screen is covered, and while the session is locked.
 
 ## Testing
 
-Headless, as in `shaderbg/README.md`, works for this one and is worth more
-than it is for shaders: a test video from `videotestsrc pattern=smpte100`
-comes back through a screenshot with the bars at exact primaries, which
-checks the colour matrix end to end. Two things the sandbox needs on top of
-that recipe: `dbus-run-session --config-file=…/share/dbus-1/session.conf`,
-and `--no-x11`.
+To test the colour matrix, run a headless Shell with `--no-x11` in a
+separate D-Bus session. Play a video made with
+`videotestsrc pattern=smpte100` and check its primary colour bars in a
+screenshot. Use `dbus-run-session --config-file=…/share/dbus-1/session.conf`
+to select the session configuration explicitly.
 
 A new typelib reaches the Shell only through `GI_TYPELIB_PATH` at login, and
 a new extension only shows up after one too.

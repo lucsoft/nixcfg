@@ -23,7 +23,37 @@ export default class WpeBgPreferences extends ExtensionPreferences {
         playback.add(pause);
         page.add(playback);
 
-        page.add(this._itemsGroup(settings));
+        const workshop = new Adw.PreferencesGroup({ title: 'Steam Workshop' });
+        const browse = new Adw.ActionRow({
+            title: 'Browse Wallpaper Workshop',
+            subtitle: 'Find video wallpapers and open them in Steam',
+            activatable: true,
+        });
+        browse.add_suffix(new Gtk.Image({ icon_name: 'go-next-symbolic' }));
+        browse.connect('activated', () => {
+            const extensionDir = Gio.File.new_for_uri(import.meta.url).get_parent().get_path();
+            const launcher = GLib.canonicalize_filename('../../../../bin/wpebg-workshop', extensionDir);
+            try {
+                Gio.Subprocess.new([launcher], Gio.SubprocessFlags.NONE);
+            } catch (error) {
+                console.warn(error.message);
+                window.add_toast(new Adw.Toast({ title: 'Could not open Wallpaper Workshop' }));
+            }
+        });
+        workshop.add(browse);
+        page.add(workshop);
+
+        let items = this._itemsGroup(settings);
+        page.add(items);
+        const refresh = () => {
+            page.remove(items);
+            items = this._itemsGroup(settings);
+            page.add(items);
+        };
+        window.connect('notify::is-active', () => {
+            if (window.is_active)
+                refresh();
+        });
     }
 
     _itemsGroup(settings) {
@@ -36,8 +66,7 @@ export default class WpeBgPreferences extends ExtensionPreferences {
         const group = new Adw.PreferencesGroup({
             title: 'Wallpaper',
             description: projects.length === 0
-                ? 'No Wallpaper Engine items found. Subscribe to some in the ' +
-                  'Steam Workshop and let Steam download them, then reopen this window.'
+                ? 'No Wallpaper Engine items found. Browse the Workshop and let Steam download your subscriptions.'
                 : 'Downloaded Wallpaper Engine items. Only video wallpapers can be ' +
                   'shown so far; scene and web ones are listed but greyed out.',
         });
@@ -60,7 +89,8 @@ export default class WpeBgPreferences extends ExtensionPreferences {
         for (const project of projects) {
             const row = new Adw.ActionRow({
                 title: GLib.markup_escape_text(project.title, -1),
-                subtitle: project.video ? `video · ${project.id}` : `${project.type} · not supported yet`,
+                subtitle: GLib.markup_escape_text(
+                    project.video ? `Video (${project.id})` : `${project.type} (unsupported)`, -1),
                 sensitive: project.video !== null,
             });
 

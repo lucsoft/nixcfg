@@ -145,14 +145,12 @@ answers `NotSupported: deprecated and does not work`. On Wayland there is no
 way to restart the Shell either, so it takes a logout. Say so instead of
 leaving it looking broken.
 
-The same goes for `shaderbg/lib`, the C half of shaderbg that the extension
-imports as `gi://ShaderBg`. It reaches the Shell through
+The same goes for `wpebg/lib`, the native part of the Wallpaper Engine
+extension. Its `gi://WpeBg` typelib reaches the Shell through
 `systemd.user.sessionVariables.GI_TYPELIB_PATH` in `home.nix`, which
-environment.d only re-reads at login, so a rebuilt typelib needs a logout too.
-Its `meson.build` names `libmutter-51` literally, as does `wpebg/lib`, so a
-mutter bump fails to configure rather than building something the Shell would
-refuse to load. Both extensions list the Shell version in `metadata.json`
-too, and the Shell skips an extension whose version is not named there.
+environment.d reads at login. Its `meson.build` names `libmutter-51` so
+the build fails when the required Mutter ABI is unavailable. The extension
+declares supported Shell versions in `metadata.json`.
 
 `--file` matters: without it `nixos-rebuild` falls back to
 `/etc/nixos/configuration.nix`, which is not this repo.

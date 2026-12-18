@@ -10,7 +10,7 @@ project('wpebg', 'c',
 
 api_version = '1.0'
 
-# Named literally, as in shaderbg/lib: a mutter bump fails to configure here
+# Use the explicit ABI name so a Mutter ABI bump fails to configure here
 # rather than building something the Shell would refuse to load.
 mutter_api_version = '51'
 mutter_req = '>= 51.0'

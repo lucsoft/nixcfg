@@ -1,9 +1,7 @@
 /* A ClutterEffect that draws a WpeBgPlayer's frames over a background actor.
  *
- * Same shape as shaderbg's effect, and for the same reason: it stays an
- * effect on MetaBackgroundActor rather than replacing its content or adding
- * a child, so the actor is still a MetaCullable and Mutter still skips it
- * when a window covers it.
+ * Applying the effect to MetaBackgroundActor preserves the actor's
+ * MetaCullable behavior. Mutter can skip it when a window covers it.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
