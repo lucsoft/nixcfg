@@ -41,23 +41,23 @@
       },
       "branch": "release-26.11",
       "submodules": false,
-      "revision": "3be7d9ff828ecc71ea5f1228ccaa235e59c510a0",
-      "url": "https://github.com/nix-community/home-manager/archive/3be7d9ff828ecc71ea5f1228ccaa235e59c510a0.tar.gz",
-      "hash": "sha256-zybrwawu3muLEEEariE7Jb8cQQV/UyjmL5q3OzTJVmU="
+      "revision": "51bc9304396d3db61783985de641b2b02ab02ff0",
+      "url": "https://github.com/nix-community/home-manager/archive/51bc9304396d3db61783985de641b2b02ab02ff0.tar.gz",
+      "hash": "sha256-OOuIG3z2opCga47+/GvUKIxi47Xdslk0OCxGDE6A5ng="
     },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.11",
       "artifact": "nixexprs.tar.xz",
-      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.2553.58ac2f0e900f/nixexprs.tar.xz",
-      "hash": "sha256-5iNoC53gzONtiKbsxHUvdIbzsE0UNRlivtGxvkfwNRM="
+      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.2936.d33083e70a19/nixexprs.tar.xz",
+      "hash": "sha256-XqV4e7MsWOcxW6pbiaMAGdJPAdGH+jvBebr6vhJhmAU="
     },
     "nixpkgs-unstable": {
       "type": "Channel",
       "name": "nixos-unstable",
       "artifact": "nixexprs.tar.xz",
-      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1142255.39b5f66b5e5b/nixexprs.tar.xz",
-      "hash": "sha256-zsKOzohNknKI3FfrbWAdSFvq2di/VyGUHtca4IMzQO8="
+      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1143916.23bf3288d87f/nixexprs.tar.xz",
+      "hash": "sha256-vaHcLEvJYSWZxA8JACbMyoInlrige/XJbC8mJBsitds="
     },
     "rex": {
       "type": "Url",
