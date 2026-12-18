@@ -5,43 +5,47 @@ import { APP_ID } from './workshop.js';
 
 const decoder = new TextDecoder();
 const MAX_LOG_READ = 64 * 1024;
+const SPEED_WINDOW_US = 3 * GLib.USEC_PER_SEC;
 
-function fileContents(path) {
+// SteamCMD writes chunks out of order into sparse files, so the file size
+// runs ahead of the download; allocated blocks track it closely.
+function allocatedBytes(dir) {
+    let total = 0;
+    let children;
     try {
-        return decoder.decode(GLib.file_get_contents(path)[1]);
+        children = dir.enumerate_children('standard::name,standard::type,unix::blocks',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
     } catch {
-        return '';
+        return 0;
     }
-}
-
-function steamCommandPid(rootPid) {
-    // The Nix launcher wraps SteamCMD in a shell and a bubblewrap process.
-    const pending = [rootPid];
-    for (let index = 0; index < pending.length && index < 32; index++) {
-        const pid = pending[index];
-        if (fileContents(`/proc/${pid}/comm`).trim() === 'steamcmd')
-            return pid;
-        const children = fileContents(`/proc/${pid}/task/${pid}/children`).match(/\d+/g) ?? [];
-        pending.push(...children);
+    try {
+        let info;
+        while ((info = children.next_file(null))) {
+            if (info.get_file_type() === Gio.FileType.DIRECTORY)
+                total += allocatedBytes(dir.get_child(info.get_name()));
+            else
+                total += info.get_attribute_uint64('unix::blocks') * 512;
+        }
+    } catch {
+        // Steam moves files away while committing.
+    } finally {
+        children.close(null);
     }
-    return null;
-}
-
-function writtenBytes(pid) {
-    // wchar counts bytes passed to write(), including cached file writes.
-    const match = fileContents(`/proc/${pid}/io`).match(/^wchar:\s*(\d+)/m);
-    return match ? Number(match[1]) : null;
+    return total;
 }
 
 export class SteamDownloadProgress {
-    constructor(root) {
-        this.log = Gio.File.new_for_path(GLib.build_filenamev([root, 'home', 'Steam', 'logs', 'content_log.txt']));
+    constructor(root, itemId) {
+        const steam = GLib.build_filenamev([root, 'home', 'Steam']);
+        this.log = Gio.File.new_for_path(GLib.build_filenamev([steam, 'logs', 'content_log.txt']));
+        this.staging = Gio.File.new_for_path(
+            GLib.build_filenamev([steam, 'steamapps', 'workshop', 'downloads', APP_ID, itemId]));
         const info = this.logInfo();
         this.offset = info?.get_size() ?? 0;
         this.inode = info?.get_attribute_uint64('unix::inode') ?? 0;
         this.total = 0;
-        this.staged = 0;
         this.committing = false;
+        this.samples = [];
     }
 
     logInfo() {
@@ -83,30 +87,34 @@ export class SteamDownloadProgress {
         }
     }
 
+    speed(done) {
+        const now = GLib.get_monotonic_time();
+        this.samples.push({ now, done });
+        while (this.samples.length > 2 && now - this.samples[0].now > SPEED_WINDOW_US)
+            this.samples.shift();
+        const first = this.samples[0];
+        const elapsed = (now - first.now) / GLib.USEC_PER_SEC;
+        return elapsed >= 1 ? Math.max(0, done - first.done) / elapsed : null;
+    }
+
     read() {
-        this.commandPid ??= this.pid ? steamCommandPid(this.pid) : null;
-        const bytes = this.commandPid ? writtenBytes(this.commandPid) : null;
-        if (bytes == null)
-            this.commandPid = null;
         for (const line of this.newLogLines().split('\n')) {
             if (!line.includes(`AppID ${APP_ID} `))
                 continue;
-            const start = line.match(/update started.*\bstage\s+(\d+)\/(\d+)/);
+            const start = line.match(/update started.*\bstage\s+\d+\/(\d+)/);
             if (start) {
-                this.staged = Number(start[1]);
-                this.total = Number(start[2]);
-                this.baseline = this.lastBytes ?? bytes;
+                this.total = Number(start[1]);
                 this.committing = false;
+                this.samples = [];
             } else if (line.includes('Workshop update changed') && line.includes('Committing')) {
                 this.committing = true;
             }
         }
-        this.lastBytes = bytes;
         if (this.committing)
             return { committing: true };
-        if (!this.total || this.baseline == null || bytes == null)
+        if (!this.total)
             return null;
-        const done = this.staged + Math.max(0, bytes - this.baseline);
-        return { done: Math.min(done, this.total), total: this.total };
+        const done = Math.min(allocatedBytes(this.staging), this.total);
+        return { done, total: this.total, speed: this.speed(done) };
     }
 }

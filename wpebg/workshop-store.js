@@ -907,7 +907,7 @@ class WorkshopWindow {
 
     runDownload(item, account, dialog, toolbar, form) {
         const root = steamCmdDirectory;
-        const downloadProgress = new SteamDownloadProgress(root);
+        const downloadProgress = new SteamDownloadProgress(root, item.publishedfileid);
         const isolatedHome = GLib.build_filenamev([root, 'home']);
         if (GLib.mkdir_with_parents(isolatedHome, 0o700) < 0) {
             this.overlay.add_toast(new Adw.Toast({ title: 'Could not create the download folder' }));
@@ -971,8 +971,9 @@ class WorkshopWindow {
                 const value = Math.min(estimate.done / estimate.total, 0.99);
                 const written = GLib.format_size(estimate.done);
                 const total = GLib.format_size(estimate.total);
+                const speed = estimate.speed ? ` · ${GLib.format_size(estimate.speed)}/s` : '';
                 status.label = 'Downloading wallpaper from Steam';
-                showProgress(value, `≈ ${Math.floor(value * 100)}% (${written} / ${total})`);
+                showProgress(value, `${Math.floor(value * 100)}% · ${written} of ${total}${speed}`);
             }
             return GLib.SOURCE_CONTINUE;
         });
@@ -1093,11 +1094,9 @@ class WorkshopWindow {
         terminal.spawn_async(Vte.PtyFlags.DEFAULT, root,
             [STEAMCMD, '+force_install_dir', root, '+login', account,
                 '+workshop_download_item', APP_ID, item.publishedfileid, '+quit'],
-            environment, GLib.SpawnFlags.DEFAULT, null, -1, spawn, (_terminal, pid, error) => {
+            environment, GLib.SpawnFlags.DEFAULT, null, -1, spawn, (_terminal, _pid, error) => {
                 if (error)
                     finish('Could not start SteamCMD');
-                else
-                    downloadProgress.pid = pid;
             });
     }
 
