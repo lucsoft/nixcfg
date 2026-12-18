@@ -16,6 +16,8 @@
 , passt
 , writeShellScript
 , vte-gtk4
+, webkitgtk_6_0
+, linux-wallpaperengine
 , gst_all_1
 }:
 
@@ -47,7 +49,7 @@ stdenvNoCC.mkDerivation {
   # glib for glib-compile-schemas; the compiled schema has to sit next to
   # extension.js.
   nativeBuildInputs = [ glib gobject-introspection wrapGAppsHook4 makeWrapper ];
-  buildInputs = [ gtk4 libadwaita libsoup_3 glib-networking vte-gtk4 ];
+  buildInputs = [ gtk4 libadwaita libsoup_3 glib-networking vte-gtk4 webkitgtk_6_0 ];
   dontWrapGApps = true;
 
   installPhase = ''
@@ -55,7 +57,8 @@ stdenvNoCC.mkDerivation {
 
     dir=$out/share/gnome-shell/extensions/${uuid}
 
-    install -Dm644 metadata.json extension.js prefs.js workshop.js workshop-store.js steam-progress.js -t $dir
+    install -Dm644 metadata.json extension.js prefs.js workshop.js workshop-store.js steam-progress.js \
+      desktop-window.js web.js -t $dir
     install -Dm644 de.lucsoft.wpebg.Workshop.desktop -t $out/share/applications
 
     install -Dm644 schemas/de.lucsoft.wpebg.gschema.xml \
@@ -71,6 +74,13 @@ stdenvNoCC.mkDerivation {
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
       ${lib.optionalString stdenvNoCC.hostPlatform.isx86_64 "--set WPEBG_STEAMCMD ${downloadClient}"} \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/workshop-store.js"
+    # The renderers for web and scene wallpapers; the extension finds them
+    # next to its own directory.
+    makeWrapper ${lib.getExe gjs} "$out/bin/wpebg-web" \
+      "''${gappsWrapperArgs[@]}" \
+      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
+      --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/web.js"
+    ln -s ${lib.getExe linux-wallpaperengine} "$out/bin/wpebg-scene"
     substituteInPlace "$out/share/applications/de.lucsoft.wpebg.Workshop.desktop" \
       --replace-fail "Exec=wpebg-workshop" "Exec=$out/bin/wpebg-workshop"
   '';

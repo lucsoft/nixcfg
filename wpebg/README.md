@@ -1,23 +1,52 @@
 # wpebg
 
-A GNOME Shell extension that plays a Wallpaper Engine video wallpaper —
-a Steam Workshop item of app 431960 — as the desktop background.
+A GNOME Shell extension that shows a Wallpaper Engine wallpaper — a Steam
+Workshop item of app 431960, video, scene or web — as the desktop background.
 
 ## Why inside the Shell
 
 Wallpaper Engine has no Linux build, and the Linux reimplementations do not
-reach a GNOME desktop: linux-wallpaperengine draws through `wlr-layer-shell`,
-which Mutter does not implement, and the KDE plugin is a Plasma wallpaper
-plugin. wpebg adds an effect to `Meta.BackgroundActor` inside the compositor
-process. Mutter can still cull the background behind windows.
+reach a GNOME desktop on their own: linux-wallpaperengine draws through
+`wlr-layer-shell`, which Mutter does not implement, and the KDE plugin is a
+Plasma wallpaper plugin. For videos, wpebg adds an effect to
+`Meta.BackgroundActor` inside the compositor process. Mutter can still cull
+the background behind windows.
+
+## Scene and web wallpapers
+
+These draw in a helper process, one per monitor, which the Shell starts with
+`Meta.WaylandClient`. That lets the extension recognise the helper's window
+and make it a desktop window (`Meta.WindowType.DESKTOP`): below all windows,
+on every workspace, outside the window lists and the overview. Its size is
+set when the window is created, before the first configure; set later, GTK
+has already sized itself to the work area.
+
+- **Web**: `wpebg-web`, a WebKitGTK view. The page reaches only its own item
+  directory, through a `wpebg-item://` scheme rather than `file://`, since
+  Workshop pages are anyone's upload. The page API gets the item's default
+  properties; audio and media listeners never fire. Links open in the
+  browser, and only on a click.
+- **Scene**: linux-wallpaperengine in window mode. Scenes draw with shaders
+  and materials from Wallpaper Engine's own `assets`, so the first scene
+  download in the viewer also installs Wallpaper Engine (Windows build,
+  about 700 MB to download) next to the SteamCMD data. Scenes look only as
+  good as linux-wallpaperengine renders them; Puppet Warp, for one, is
+  missing, and some scenes stop it outright. Then the ordinary background
+  stays and the journal names the scene.
+
+A fullscreen window stops (`SIGSTOP`) the helper of its monitor. The window
+and its last frame stay where they are, and the helper continues on
+`SIGCONT`.
 
 ## Where items come from
 
 Open **Wallpaper Workshop** from the app launcher or from the extension
-preferences. The native Adwaita viewer shows public video wallpapers in a
+preferences. It has two pages. **Discover** shows public wallpapers in a
 scrolling mosaic with up to five columns, search, sorting and Steam tags. Open
-the filter sidebar to set a minimum star rating or resolution, or browse
-the tag groups. Minimum resolution uses the shorter edge of the tagged image
+the filter sidebar to pick a type (video, scene or web; any of them by
+default, never Windows applications), set a minimum star rating or
+resolution, or browse the tag groups. The groups for Workshop assets and
+scripts are left out. Minimum resolution uses the shorter edge of the tagged image
 dimensions, including portrait and ultrawide wallpapers.
 Under **Curation**, filter by **Approved**, the Steam Workshop tag for
 wallpapers hand-picked by the Wallpaper Engine team.
@@ -30,7 +59,7 @@ Browsing requires an internet connection.
 
 Select a wallpaper to see its uncropped image and details. **Preview** appears
 for downloaded videos and listings with animated or video previews on Steam.
-For a downloaded video, **Preview on Desktop** shows it on the GNOME
+For a downloaded wallpaper, **Preview on Desktop** shows it on the GNOME
 background for 15 seconds. The selected wallpaper returns automatically.
 On x86-64,
 **Download** runs Valve's SteamCMD in the background. The first download asks
@@ -45,11 +74,17 @@ progress bar, and in **Show Log** on the toast of a failed download.
 SteamCMD runs in its own network namespace, so Steam treats it as a separate
 machine and does not log the desktop Steam client off.
 The viewer keeps these downloads in its own data directory and offers
-**Set as Wallpaper** when it finds the downloaded video.
+**Set as Wallpaper** when it finds the downloaded wallpaper.
+
+**Installed** lists every item found on this computer, with the GNOME
+background as **None**. Click one to make it the wallpaper. The secondary
+click or a long press opens **Preview on Desktop**, **Steam Workshop** and,
+for the viewer's own downloads, **Delete**. Items that cannot be shown are
+dimmed and say why. The page reads the libraries again whenever it is opened
+or the window becomes active, so items the Steam client downloads appear on
+their own.
 
 **Steam Workshop** opens the Steam page if you prefer to subscribe there.
-After a Steam client download, return to the viewer or use **Refresh
-downloaded wallpapers** in the header.
 
 Workshop items need a Steam account that owns Wallpaper Engine; Steam itself
 downloads them into
@@ -57,8 +92,8 @@ downloads them into
 every item in every library named in `libraryfolders.vdf`, plus the app's
 own `projects/defaultprojects` and `projects/myprojects` if it is installed.
 Each item is a directory with a `project.json`; `type` says what it is and
-`file` names the video. Only `video` items can be shown; `scene` and `web`
-are listed greyed out.
+`file` names the video, the page or the scene. `video`, `scene` and `web`
+items can be shown; applications are listed greyed out.
 
 Workshop content belongs to its authors. Nothing of it goes in this
 repository — the setting stores only the item's path.

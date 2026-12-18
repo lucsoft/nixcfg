@@ -11,7 +11,10 @@ import Soup from 'gi://Soup?version=3.0';
 import Vte from 'gi://Vte?version=3.91';
 
 import { SteamDownloadProgress } from './steam-progress.js';
-import { APP_ID, PREVIEW_BUS, PREVIEW_SECONDS, itemDirectories, readProject, steamCmdDirectory } from './workshop.js';
+import {
+    APP_ID, PREVIEW_BUS, PREVIEW_SECONDS, isPlayable, itemDirectories, readProject, steamCmdDirectory,
+    wallpaperEngineAssets, wallpaperEngineDirectory,
+} from './workshop.js';
 
 const COMMUNITY = 'https://steamcommunity.com';
 const SORTS = [
@@ -25,6 +28,9 @@ const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
 const STEAM_ACCOUNT = /^[A-Za-z0-9_]{3,64}$/;
 const APPROVED_TAG = 'Approved';
 const RESOLUTION_MINIMUMS = [0, 720, 768, 1080, 1440, 2160];
+const TYPES = ['', 'Video', 'Scene', 'Web'];
+// Tag groups for Workshop assets and scripts, not for wallpapers.
+const HIDDEN_GROUPS = ['Type', 'Resolution', 'Asset Type', 'Asset Genre', 'Script Type'];
 const RESULTS_PER_BATCH = 12;
 const PAGES_PER_BATCH = 8;
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
@@ -33,6 +39,8 @@ Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
 Gio._promisify(Gio.OutputStream.prototype, 'write_all_async');
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(GdkPixbuf.PixbufAnimation, 'new_from_stream_async', 'new_from_stream_finish');
+Gio._promisify(GdkPixbuf.Pixbuf, 'new_from_stream_at_scale_async', 'new_from_stream_finish');
+Gio._promisify(Gio.File.prototype, 'read_async');
 
 const WorkshopPreview = GObject.registerClass(class WorkshopPreview extends Gtk.Picture {
     vfunc_get_request_mode() {
@@ -48,10 +56,24 @@ const WorkshopPreview = GObject.registerClass(class WorkshopPreview extends Gtk.
     }
 });
 
-function browseUrl(term, { sort, days }, page, tags) {
-    const required = ['Video', ...tags.include].map(tag =>
+// A 16:9 tile that takes the width its grid column gives it.
+const LibraryCover = GObject.registerClass(class LibraryCover extends Gtk.Picture {
+    vfunc_get_request_mode() {
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH;
+    }
+
+    vfunc_measure(orientation, forSize) {
+        if (orientation === Gtk.Orientation.HORIZONTAL)
+            return [160, 240, -1, -1];
+        return [0, Math.round((forSize >= 0 ? forSize : 240) * 9 / 16), -1, -1];
+    }
+});
+
+function browseUrl(term, { sort, days }, page, tags, type) {
+    // Without a type, everything wpebg can show: Applications are Windows programs.
+    const required = [...(type ? [type] : []), ...tags.include].map(tag =>
         '&requiredtags%5B%5D=' + GLib.Uri.escape_string(tag, null, false)).join('');
-    const excluded = tags.exclude.map(tag =>
+    const excluded = [...tags.exclude, ...(type ? [] : ['Application'])].map(tag =>
         '&excludedtags%5B%5D=' + GLib.Uri.escape_string(tag, null, false)).join('');
     return COMMUNITY + '/workshop/browse/?appid=' + APP_ID +
         '&section=readytouseitems&l=english' + required + excluded +
@@ -91,6 +113,28 @@ function previewUrl(url, width = 480) {
     return match ? (width ? match[0] + `?imw=${width}&ima=fit` : match[0]) : null;
 }
 
+// The picture GNOME shows when no wallpaper is chosen; slideshows have none.
+function gnomeBackground() {
+    const settings = new Gio.Settings({ schema_id: 'org.gnome.desktop.background' });
+    const dark = Adw.StyleManager.get_default().dark;
+    const uri = settings.get_string(dark ? 'picture-uri-dark' : 'picture-uri') || settings.get_string('picture-uri');
+    const path = uri ? Gio.File.new_for_uri(uri).get_path() : null;
+    return path && !path.endsWith('.xml') && GLib.file_test(path, GLib.FileTest.IS_REGULAR) ? path : null;
+}
+
+function deleteTree(file) {
+    const info = file.query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    if (info.get_file_type() === Gio.FileType.DIRECTORY) {
+        for (const child of file.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null))
+            deleteTree(file.get_child(child.get_name()));
+    }
+    file.delete(null);
+}
+
+function isScene(item) {
+    return item.tags?.some(tag => tag.tag === 'Scene') ?? false;
+}
+
 function isApproved(item) {
     return item.tags?.some(tag => tag.tag === APPROVED_TAG) ?? false;
 }
@@ -117,33 +161,25 @@ class WorkshopWindow {
         const toolbar = new Adw.ToolbarView();
         this.overlay.set_child(toolbar);
 
-        const header = new Adw.HeaderBar({
-            title_widget: new Adw.WindowTitle({
-                title: 'Wallpaper Workshop',
-                subtitle: 'Steam Workshop for Wallpaper Engine',
-            }),
-        });
+        this.pages = new Adw.ViewStack({ vexpand: true });
+        const switcher = new Adw.ViewSwitcher({ stack: this.pages, policy: Adw.ViewSwitcherPolicy.WIDE });
+        const header = new Adw.HeaderBar({ title_widget: switcher });
         toolbar.add_top_bar(header);
-        const refresh = new Gtk.Button({
-            icon_name: 'view-refresh-symbolic',
-            tooltip_text: 'Refresh downloaded wallpapers',
-        });
-        refresh.connect('clicked', () => {
-            this.refreshInstalled();
-            this.overlay.add_toast(new Adw.Toast({ title: 'Checked Steam downloads' }));
-        });
-        header.pack_end(refresh);
+        const switcherBar = new Adw.ViewSwitcherBar({ stack: this.pages });
+        toolbar.add_bottom_bar(switcherBar);
+        toolbar.set_content(this.pages);
 
         const filters = new Gtk.Box({
             spacing: 12, margin_top: 12, margin_bottom: 12, margin_start: 16, margin_end: 16,
         });
-        this.search = new Gtk.SearchEntry({ placeholder_text: 'Search video wallpapers', hexpand: true });
+        this.search = new Gtk.SearchEntry({ placeholder_text: 'Search wallpapers', hexpand: true });
         this.sort = Gtk.DropDown.new_from_strings(SORTS.map(({ label }) => label));
         filters.append(this.search);
         filters.append(this.sort);
         this.filterMenu = new Gtk.ToggleButton({ label: 'Filters', sensitive: false });
         filters.append(this.filterMenu);
-        toolbar.add_top_bar(filters);
+        const discover = new Adw.ToolbarView();
+        discover.add_top_bar(filters);
 
         this.status = new Adw.StatusPage();
         this.retry = new Gtk.Button({ label: 'Retry', halign: Gtk.Align.CENTER });
@@ -160,7 +196,9 @@ class WorkshopWindow {
         this.filterSplit.add_css_class('workshop-split');
         this.filterSplit.bind_property('show-sidebar', this.filterMenu, 'active',
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE);
-        toolbar.set_content(this.filterSplit);
+        discover.set_content(this.filterSplit);
+        this.pages.add_titled_with_icon(discover, 'discover', 'Discover', 'system-search-symbolic');
+        this.pages.add_titled_with_icon(this.buildLibrary(), 'installed', 'Installed', 'folder-download-symbolic');
 
         this.mosaic = new Gtk.Box({
             homogeneous: true, spacing: 14, margin_top: 6,
@@ -184,6 +222,8 @@ class WorkshopWindow {
             schemaDir.get_path(), Gio.SettingsSchemaSource.get_default(), false);
         this.settings = new Gio.Settings({ settings_schema: source.lookup('de.lucsoft.wpebg', false) });
         this.minRating = this.settings.get_uint('workshop-min-rating');
+        this.wallpaperType = TYPES.includes(this.settings.get_string('workshop-type'))
+            ? this.settings.get_string('workshop-type') : '';
         const [include, exclude] = this.settings.get_value('workshop-tags').deep_unpack();
         const minResolution = this.settings.get_uint('workshop-min-resolution') ||
             Math.max(0, ...include.map(resolutionShortEdge));
@@ -214,8 +254,20 @@ class WorkshopWindow {
         compact.add_setter(this.filterSplit, 'collapsed', true);
         compact.connect('apply', () => { this.filterSplit.show_sidebar = false; });
         this.window.add_breakpoint(compact);
+        // Only one breakpoint applies at a time, so this one repeats compact's.
+        const narrow = new Adw.Breakpoint({ condition: Adw.BreakpointCondition.parse('max-width: 550px') });
+        narrow.add_setter(this.filterSplit, 'collapsed', true);
+        narrow.add_setter(header, 'title-widget', new Adw.WindowTitle({ title: 'Wallpaper Workshop' }));
+        narrow.add_setter(switcherBar, 'reveal', true);
+        narrow.connect('apply', () => { this.filterSplit.show_sidebar = false; });
+        this.window.add_breakpoint(narrow);
 
         const changed = this.settings.connect('changed::item', () => this.updateCards());
+        this.pages.visible_child_name = this.settings.get_string('workshop-page') === 'installed' ? 'installed' : 'discover';
+        this.pages.connect('notify::visible-child-name', () => {
+            this.settings.set_string('workshop-page', this.pages.visible_child_name);
+            this.refreshLibrary();
+        });
         this.window.connect('notify::is-active', () => {
             if (this.window.is_active)
                 this.refreshInstalled();
@@ -281,6 +333,7 @@ class WorkshopWindow {
         const term = this.search.text.trim();
         const sort = SORTS[this.sort.selected];
         const tags = this.tags;
+        const type = this.wallpaperType;
         const minRating = this.minRating;
         const minResolution = this.minResolution;
         try {
@@ -291,7 +344,7 @@ class WorkshopWindow {
             for (let attempt = 0; attempt < PAGES_PER_BATCH; attempt++, page++) {
                 let result;
                 try {
-                    const bytes = await this.get(browseUrl(term, sort, page, tags), request);
+                    const bytes = await this.get(browseUrl(term, sort, page, tags, type), request);
                     result = browseResults(new TextDecoder().decode(bytes.get_data()));
                 } catch (error) {
                     if (request.is_cancelled())
@@ -345,7 +398,7 @@ class WorkshopWindow {
     }
 
     buildFilters(groups) {
-        const available = groups.filter(group => !['Type', 'Resolution'].includes(group.name) &&
+        const available = groups.filter(group => !HIDDEN_GROUPS.includes(group.name) &&
             group.tags.some(tag => !tag.admin_only))
             .sort((a, b) => Number(b.name === 'Genre') - Number(a.name === 'Genre'));
         if (!available.length)
@@ -371,6 +424,13 @@ class WorkshopWindow {
         sidebar.set_content(new Gtk.ScrolledWindow({
             hscrollbar_policy: Gtk.PolicyType.NEVER, child: sections,
         }));
+        const types = new Adw.PreferencesGroup({ title: 'Type' });
+        const typeRow = new Adw.ComboRow({
+            title: 'Wallpaper type', selected: TYPES.indexOf(this.wallpaperType),
+            model: Gtk.StringList.new(['Any', 'Video', 'Scene', 'Web']),
+        });
+        types.add(typeRow);
+        sections.append(types);
         const curation = new Adw.PreferencesGroup({ title: 'Curation' });
         const approval = new Adw.ComboRow({
             title: 'Team approval',
@@ -499,7 +559,9 @@ class WorkshopWindow {
         }
         updateSuggestions();
         this.filterMenu.sensitive = true;
-        reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length || this.minRating || this.minResolution);
+        const filtered = () => Boolean(this.tags.include.length || this.tags.exclude.length ||
+            this.minRating || this.minResolution || this.wallpaperType);
+        reset.sensitive = filtered();
 
         const saveFilters = () => {
             const include = rules.filter(({ state }) => state === 'include').map(({ tag }) => tag);
@@ -510,7 +572,7 @@ class WorkshopWindow {
                 exclude.push(APPROVED_TAG);
             this.settings.set_value('workshop-tags', new GLib.Variant('(asas)', [include, exclude]));
             this.setTags(include, exclude);
-            reset.sensitive = Boolean(include.length || exclude.length || this.minRating || this.minResolution);
+            reset.sensitive = filtered();
             this.clearFilterReload();
             this.filterReload = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 220, () => {
                 this.filterReload = 0;
@@ -532,6 +594,11 @@ class WorkshopWindow {
             saveFilters();
         });
         approval.connect('notify::selected', saveFilters);
+        typeRow.connect('notify::selected', () => {
+            this.wallpaperType = TYPES[typeRow.selected];
+            this.settings.set_string('workshop-type', this.wallpaperType);
+            saveFilters();
+        });
         rating.connect('notify::selected', () => {
             this.minRating = rating.selected;
             this.settings.set_uint('workshop-min-rating', this.minRating);
@@ -547,6 +614,7 @@ class WorkshopWindow {
                 setState(rule, null);
             updateSuggestions();
             approval.selected = 0;
+            typeRow.selected = 0;
             rating.selected = 0;
             resolution.selected = 0;
             saveFilters();
@@ -712,6 +780,12 @@ class WorkshopWindow {
                 title: 'Download Size', subtitle: GLib.format_size(Number(item.file_size)),
             }));
         }
+        const assetsRow = new Adw.ActionRow({
+            title: 'Wallpaper Engine Assets',
+            subtitle: 'Scene wallpapers draw with them. The first scene download also fetches them, about 700 MB.',
+            visible: false,
+        });
+        metadata.add(assetsRow);
         if (Number.isInteger(item.star_rating) && item.star_rating > 0) {
             metadata.add(new Adw.ActionRow({
                 title: 'Steam Rating', subtitle: `${item.star_rating} of 5 stars`,
@@ -768,9 +842,9 @@ class WorkshopWindow {
         actions.append(previewButton);
         const desktop = new Gtk.Button({
             label: 'Preview on Desktop', visible: false,
-            tooltip_text: `Temporarily show this video on your desktop for ${PREVIEW_SECONDS} seconds`,
+            tooltip_text: `Temporarily show this wallpaper on your desktop for ${PREVIEW_SECONDS} seconds`,
         });
-        desktop.connect('clicked', () => this.previewDesktop(id, desktop));
+        desktop.connect('clicked', () => this.previewDesktop(this.installed.get(id), desktop));
         actions.append(desktop);
         const steam = new Gtk.Button({ label: 'Steam Workshop' });
         steam.connect('clicked', () => this.openInSteam(id));
@@ -800,8 +874,9 @@ class WorkshopWindow {
             const active = project?.dir === this.settings.get_string('item');
             const job = this.downloads.get(id);
             previewButton.visible = Boolean(project?.video || remoteMedia);
-            desktop.visible = Boolean(project?.video);
+            desktop.visible = Boolean(project);
             download.visible = Boolean(STEAMCMD) && !project && !job;
+            assetsRow.visible = !project && isScene(item) && !wallpaperEngineAssets();
             downloadBox.visible = Boolean(job);
             if (job) {
                 downloadStatus.label = job.status;
@@ -852,13 +927,12 @@ class WorkshopWindow {
             method, params, null, Gio.DBusCallFlags.NONE, 3000, null);
     }
 
-    async previewDesktop(id, button) {
-        this.refreshInstalled();
-        const project = this.installed.get(id);
-        if (!project?.video)
+    async previewDesktop(project, button = null) {
+        if (!isPlayable(project))
             return;
 
-        button.sensitive = false;
+        if (button)
+            button.sensitive = false;
         try {
             await this.desktopPreviewCall('Start', new GLib.Variant('(s)', [project.dir]));
             this.desktopPreview?.dismiss();
@@ -881,7 +955,8 @@ class WorkshopWindow {
                 title: restart ? 'Sign out and back in to enable desktop previews' : 'Could not preview the wallpaper on the desktop',
             }));
         } finally {
-            button.sensitive = true;
+            if (button)
+                button.sensitive = true;
         }
     }
 
@@ -1150,7 +1225,7 @@ class WorkshopWindow {
     setWallpaper(id) {
         this.refreshInstalled();
         const project = this.installed.get(id);
-        return Boolean(project?.video) && this.settings.set_string('item', project.dir);
+        return isPlayable(project) && this.settings.set_string('item', project.dir);
     }
 
     downloadFinished(job, message) {
@@ -1160,8 +1235,16 @@ class WorkshopWindow {
         this.downloads.delete(id);
         this.activeDownload = null;
         this.refreshInstalled();
-        if (this.installed.has(id)) {
+        if (this.installed.has(id))
             this.settings.set_string('workshop-steam-account', job.account);
+        if (this.installed.has(id) && job.assets && !wallpaperEngineAssets() && !job.cancelling) {
+            job.failure = 'SteamCMD did not deliver the assets of Wallpaper Engine.';
+            const toast = new Adw.Toast({
+                title: 'Could not download the assets for scene wallpapers', button_label: 'Show Log', timeout: 0,
+            });
+            toast.connect('button-clicked', () => this.showDownloadLog(job));
+            this.overlay.add_toast(toast);
+        } else if (this.installed.has(id)) {
             const toast = new Adw.Toast({
                 title: `Downloaded “${job.item.title}”`, use_markup: false, button_label: 'Set as Wallpaper',
             });
@@ -1192,6 +1275,7 @@ class WorkshopWindow {
             return;
         }
         const downloadProgress = new SteamDownloadProgress(root, item.publishedfileid);
+        job.assets = isScene(item) && !wallpaperEngineAssets();
         const environment = [
             'LC_ALL=C',
             `WPEBG_STEAMCMD_ROOT=${root}`,
@@ -1209,13 +1293,13 @@ class WorkshopWindow {
                 return GLib.SOURCE_CONTINUE;
             const estimate = downloadProgress.read();
             if (estimate?.committing) {
-                this.setDownload(job, 'Installing the wallpaper', 1);
+                this.setDownload(job, estimate.assets ? 'Installing Wallpaper Engine assets' : 'Installing the wallpaper', 1);
             } else if (estimate && !nativeWorkshopProgress) {
                 const value = Math.min(estimate.done / estimate.total, 0.99);
                 const written = GLib.format_size(estimate.done);
                 const total = GLib.format_size(estimate.total);
                 const speed = estimate.speed ? ` · ${GLib.format_size(estimate.speed)}/s` : '';
-                this.setDownload(job, 'Downloading', value,
+                this.setDownload(job, estimate.assets ? 'Downloading Wallpaper Engine assets' : 'Downloading', value,
                     `${Math.floor(value * 100)}% · ${written} of ${total}${speed}`);
             }
             return GLib.SOURCE_CONTINUE;
@@ -1250,13 +1334,14 @@ class WorkshopWindow {
             let fraction = null;
             if (percentage) {
                 nativeWorkshopProgress ||= Boolean(percentage[2]);
-                status = percentage[1] ? 'Updating SteamCMD' : 'Downloading';
+                status = percentage[1] ? 'Updating SteamCMD' : job.itemDone ? 'Downloading Wallpaper Engine assets' : 'Downloading';
                 fraction = Math.min(1, Number(percentage[1] ?? percentage[2]) / 100);
             } else if (/\b(?:Downloading item|Starting Workshop download)\b/i.test(line)) {
                 status = 'Downloading';
             } else if (/\b(?:Success\. Downloaded item|Download item \d+ result\s*:\s*OK)\b/i.test(line)) {
-                status = 'Checking the download';
-                fraction = 1;
+                job.itemDone = true;
+                status = job.assets ? 'Downloading Wallpaper Engine assets' : 'Checking the download';
+                fraction = job.assets ? null : 1;
             } else if (/\b(?:logging in|connecting.*Steam)\b/i.test(line)) {
                 status = 'Connecting to Steam';
             } else if (/\b(?:confirm|approve).*(?:Steam Guard|Steam Mobile|mobile app)\b/i.test(line)) {
@@ -1289,7 +1374,11 @@ class WorkshopWindow {
         terminal.connect('child-exited', () => finish('SteamCMD did not deliver a playable video.'));
         terminal.spawn_async(Vte.PtyFlags.DEFAULT, root,
             [STEAMCMD, '+force_install_dir', root, '+login', account,
-                '+workshop_download_item', APP_ID, item.publishedfileid, '+quit'],
+                '+workshop_download_item', APP_ID, item.publishedfileid,
+                // Wallpaper Engine is a Windows app, so SteamCMD has to be told.
+                ...(job.assets ? ['+@sSteamCmdForcePlatformType', 'windows',
+                    '+force_install_dir', wallpaperEngineDirectory, '+app_update', APP_ID] : []),
+                '+quit'],
             environment, GLib.SpawnFlags.DEFAULT, null, -1, job.spawn, (_terminal, _pid, error) => {
                 if (error)
                     finish(job.cancelling ? null : 'Could not start SteamCMD');
@@ -1311,7 +1400,7 @@ class WorkshopWindow {
         const chosen = this.settings.get_string('item');
         for (const dir of itemDirectories({ workshopOnly: true })) {
             const project = readProject(dir);
-            if (project?.video && (dir === chosen || !this.installed.has(project.id)))
+            if (isPlayable(project) && (dir === chosen || !this.installed.has(project.id)))
                 this.installed.set(project.id, project);
         }
         this.updateCards();
@@ -1321,6 +1410,233 @@ class WorkshopWindow {
         for (const [id, { installed }] of this.cards)
             installed.visible = this.installed.has(id);
         this.detailUpdate?.();
+        this.refreshLibrary();
+    }
+
+    buildLibrary() {
+        this.library = new Gtk.Box({
+            homogeneous: true, spacing: 14, margin_top: 6, margin_bottom: 16, margin_start: 16, margin_end: 16,
+        });
+        this.libraryCards = [];
+        this.libraryColumns = 5;
+
+        const actions = new Gio.SimpleActionGroup();
+        const project = parameter => this.libraryCards.find(({ project }) => project?.dir === parameter.unpack())?.project;
+        for (const [name, run] of [
+            ['preview', target => this.previewDesktop(target)],
+            ['steam', target => this.openInSteam(target.id)],
+            ['delete', target => this.confirmDelete(target)],
+        ]) {
+            const action = new Gio.SimpleAction({ name, parameter_type: new GLib.VariantType('s') });
+            action.connect('activate', (_action, parameter) => {
+                const target = project(parameter);
+                if (target)
+                    run(target);
+            });
+            actions.add_action(action);
+        }
+        this.library.insert_action_group('library', actions);
+
+        const discover = new Gtk.Button({ label: 'Discover Wallpapers', halign: Gtk.Align.CENTER });
+        discover.add_css_class('pill');
+        discover.add_css_class('suggested-action');
+        discover.connect('clicked', () => { this.pages.visible_child_name = 'discover'; });
+        const empty = new Adw.StatusPage({
+            icon_name: 'folder-download-symbolic', title: 'No Wallpapers Yet',
+            description: 'Wallpapers you download from the Workshop show up here.', child: discover,
+        });
+        const grid = new Adw.BreakpointBin({
+            width_request: 180, height_request: 180,
+            child: new Gtk.ScrolledWindow({
+                hscrollbar_policy: Gtk.PolicyType.NEVER,
+                child: new Gtk.Viewport({ child: this.library, vscroll_policy: Gtk.ScrollablePolicy.NATURAL }),
+            }),
+        });
+        for (const [width, columns] of [[1000, 4], [790, 3], [585, 2], [380, 1]]) {
+            const breakpoint = new Adw.Breakpoint({
+                condition: Adw.BreakpointCondition.parse(`max-width: ${width}px`),
+            });
+            breakpoint.connect('apply', () => this.layoutLibrary(columns));
+            breakpoint.connect('unapply', () => this.layoutLibrary(5));
+            grid.add_breakpoint(breakpoint);
+        }
+        this.libraryStack = new Gtk.Stack();
+        this.libraryStack.add_named(grid, 'items');
+        this.libraryStack.add_named(empty, 'empty');
+        return this.libraryStack;
+    }
+
+    // Same-height tiles dealt round-robin into columns line up as a grid.
+    layoutLibrary(count = this.libraryColumns) {
+        this.libraryColumns = count;
+        for (const { button } of this.libraryCards)
+            button.get_parent()?.remove(button);
+        while (this.library.get_first_child())
+            this.library.remove(this.library.get_first_child());
+        const columns = Array.from({ length: count }, () => {
+            const column = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
+            this.library.append(column);
+            return column;
+        });
+        this.libraryCards.forEach(({ button }, index) => columns[index % count].append(button));
+    }
+
+    refreshLibrary() {
+        if (!this.library || this.pages.visible_child_name !== 'installed')
+            return;
+        const chosen = this.settings.get_string('item');
+        const projects = new Map();
+        for (const dir of itemDirectories()) {
+            const project = readProject(dir);
+            if (project && (dir === chosen || !projects.has(project.id)))
+                projects.set(project.id, project);
+        }
+        const sorted = [...projects.values()].sort((a, b) =>
+            Number(this.libraryReason(b) === null) - Number(this.libraryReason(a) === null) ||
+            a.title.localeCompare(b.title));
+        const key = JSON.stringify(sorted.map(({ dir }) => dir));
+        if (key !== this.libraryKey) {
+            this.libraryKey = key;
+            this.libraryCards = [null, ...sorted].map(project => this.libraryCard(project));
+            this.layoutLibrary();
+        }
+        for (const { project, button, current } of this.libraryCards) {
+            const active = (project?.dir ?? '') === chosen;
+            current.visible = active;
+            if (active)
+                button.add_css_class('workshop-current');
+            else
+                button.remove_css_class('workshop-current');
+        }
+        this.libraryStack.visible_child_name = sorted.length ? 'items' : 'empty';
+    }
+
+    // GTK's own loaders skip GIF, the usual Workshop preview; the first frame
+    // at tile size is all a tile needs.
+    async loadLibraryPreview(picture, path) {
+        try {
+            const stream = await Gio.File.new_for_path(path).read_async(GLib.PRIORITY_LOW, null);
+            const pixbuf = await GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, 480, 480, true, null);
+            picture.paintable = Gdk.Texture.new_for_pixbuf(pixbuf);
+        } catch {
+            // The tile keeps its plain background.
+        }
+    }
+
+    // Why an installed item cannot be shown, or null when it can.
+    libraryReason(project) {
+        if (!isPlayable(project))
+            return project.type === 'application' ? 'Windows programs cannot run as a wallpaper' : 'This wallpaper cannot be shown';
+        if (project.scene && !wallpaperEngineAssets())
+            return 'Needs the assets of Wallpaper Engine; download a scene wallpaper to fetch them';
+        return null;
+    }
+
+    libraryCard(project) {
+        const picture = new LibraryCover({ content_fit: Gtk.ContentFit.COVER });
+        const preview = project ? project.preview : gnomeBackground();
+        if (preview)
+            this.loadLibraryPreview(picture, preview);
+        const cover = new Gtk.Overlay({ child: picture, overflow: Gtk.Overflow.HIDDEN });
+        cover.add_css_class('workshop-library-cover');
+        if (!preview) {
+            cover.add_overlay(new Gtk.Image({
+                icon_name: project ? 'image-x-generic-symbolic' : 'preferences-desktop-wallpaper-symbolic',
+                pixel_size: 32, halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER,
+            }));
+        }
+        const current = new Gtk.Image({
+            icon_name: 'object-select-symbolic', tooltip_text: 'Current wallpaper',
+            halign: Gtk.Align.END, valign: Gtk.Align.START, margin_top: 8, margin_end: 8,
+        });
+        current.add_css_class('workshop-installed');
+        cover.add_overlay(current);
+
+        const reason = project ? this.libraryReason(project) : null;
+        const kind = project ? project.type.replace(/^\w/, c => c.toUpperCase()) : null;
+        // A short natural width, so long titles do not widen the columns.
+        const title = new Gtk.Label({
+            label: project?.title ?? 'None', xalign: 0, ellipsize: Pango.EllipsizeMode.END, max_width_chars: 16,
+        });
+        title.add_css_class('heading');
+        const subtitle = new Gtk.Label({
+            label: kind ?? 'The ordinary GNOME background',
+            xalign: 0, ellipsize: Pango.EllipsizeMode.END, max_width_chars: 16,
+        });
+        subtitle.add_css_class('dim-label');
+        subtitle.add_css_class('caption');
+        const caption = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL, spacing: 2,
+            margin_top: 8, margin_bottom: 10, margin_start: 12, margin_end: 12,
+        });
+        caption.append(title);
+        caption.append(subtitle);
+        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        box.append(cover);
+        box.append(caption);
+        const button = new Gtk.Button({ child: box, tooltip_text: reason ?? project?.title ?? null });
+        button.add_css_class('workshop-card');
+        if (reason)
+            box.add_css_class('dim-label');
+        button.connect('clicked', () => {
+            if (reason)
+                this.overlay.add_toast(new Adw.Toast({ title: reason }));
+            else if (this.settings.set_string('item', project?.dir ?? '') && project)
+                this.overlay.add_toast(new Adw.Toast({ title: `Wallpaper set to “${project.title}”`, use_markup: false }));
+        });
+
+        if (project) {
+            const menu = new Gio.Menu();
+            const target = new GLib.Variant('s', project.dir);
+            const add = (label, action) => {
+                const item = Gio.MenuItem.new(label, null);
+                item.set_action_and_target_value(`library.${action}`, target);
+                menu.append_item(item);
+            };
+            if (!reason)
+                add('Preview on Desktop', 'preview');
+            if (/^\d+$/.test(project.id))
+                add('Steam Workshop', 'steam');
+            if (project.dir.startsWith(steamCmdDirectory + '/'))
+                add('Delete', 'delete');
+            const popover = new Gtk.PopoverMenu({ menu_model: menu, has_arrow: false, halign: Gtk.Align.START });
+            popover.set_parent(button);
+            const open = (x, y) => {
+                popover.pointing_to = new Gdk.Rectangle({ x, y, width: 1, height: 1 });
+                popover.popup();
+            };
+            const click = new Gtk.GestureClick({ button: Gdk.BUTTON_SECONDARY });
+            click.connect('pressed', (_gesture, _count, x, y) => open(x, y));
+            button.add_controller(click);
+            const press = new Gtk.GestureLongPress();
+            press.connect('pressed', (_gesture, x, y) => open(x, y));
+            button.add_controller(press);
+        }
+        return { project, button, current };
+    }
+
+    confirmDelete(project) {
+        const dialog = new Adw.AlertDialog({
+            heading: 'Delete Wallpaper?', body: `“${project.title}” is removed from this computer.`,
+            default_response: 'cancel', close_response: 'cancel',
+        });
+        dialog.add_response('cancel', 'Cancel');
+        dialog.add_response('delete', 'Delete');
+        dialog.set_response_appearance('delete', Adw.ResponseAppearance.DESTRUCTIVE);
+        dialog.connect('response', (_dialog, response) => {
+            if (response !== 'delete')
+                return;
+            if (this.settings.get_string('item') === project.dir)
+                this.settings.set_string('item', '');
+            try {
+                deleteTree(Gio.File.new_for_path(project.dir));
+            } catch (error) {
+                console.warn(error.message);
+                this.overlay.add_toast(new Adw.Toast({ title: 'Could not delete the wallpaper' }));
+            }
+            this.refreshInstalled();
+        });
+        dialog.present(this.window);
     }
 
     openInSteam(id) {
@@ -1402,6 +1718,13 @@ app.connect('startup', () => {
         progressbar.workshop-progress > trough > progress {
             min-height: 6px;
             border-radius: 999px;
+        }
+        .workshop-library-cover {
+            border-radius: 12px 12px 0 0;
+            background: alpha(currentColor, .06);
+        }
+        button.workshop-card.workshop-current {
+            box-shadow: 0 2px 6px alpha(black, .18), 0 0 0 2px var(--accent-bg-color);
         }
         .workshop-installed, .workshop-approved {
             padding: 5px;

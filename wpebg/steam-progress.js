@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { APP_ID } from './workshop.js';
+import { APP_ID, wallpaperEngineDirectory } from './workshop.js';
 
 const decoder = new TextDecoder();
 const MAX_LOG_READ = 64 * 1024;
@@ -38,8 +38,12 @@ export class SteamDownloadProgress {
     constructor(root, itemId) {
         const steam = GLib.build_filenamev([root, 'home', 'Steam']);
         this.log = Gio.File.new_for_path(GLib.build_filenamev([steam, 'logs', 'content_log.txt']));
-        this.staging = Gio.File.new_for_path(
+        this.itemStaging = Gio.File.new_for_path(
             GLib.build_filenamev([steam, 'steamapps', 'workshop', 'downloads', APP_ID, itemId]));
+        // Wallpaper Engine itself, fetched with the first scene wallpaper.
+        this.appStaging = Gio.File.new_for_path(
+            GLib.build_filenamev([wallpaperEngineDirectory, 'steamapps', 'downloading', APP_ID]));
+        this.kind = 'Workshop';
         const info = this.logInfo();
         this.offset = info?.get_size() ?? 0;
         this.inode = info?.get_attribute_uint64('unix::inode') ?? 0;
@@ -102,19 +106,26 @@ export class SteamDownloadProgress {
             if (!line.includes(`AppID ${APP_ID} `))
                 continue;
             const start = line.match(/update started.*\bstage\s+\d+\/(\d+)/);
+            const change = line.match(/\b(Workshop|App) update changed\b/);
             if (start) {
                 this.total = Number(start[1]);
                 this.committing = false;
                 this.samples = [];
-            } else if (line.includes('Workshop update changed') && line.includes('Committing')) {
-                this.committing = true;
+            } else if (change) {
+                if (change[1] !== this.kind) {
+                    this.kind = change[1];
+                    this.total = 0;
+                    this.committing = false;
+                }
+                this.committing ||= line.includes('Committing');
             }
         }
+        const assets = this.kind === 'App';
         if (this.committing)
-            return { committing: true };
+            return { committing: true, assets };
         if (!this.total)
             return null;
-        const done = Math.min(allocatedBytes(this.staging), this.total);
-        return { done, total: this.total, speed: this.speed(done) };
+        const done = Math.min(allocatedBytes(assets ? this.appStaging : this.itemStaging), this.total);
+        return { done, total: this.total, speed: this.speed(done), assets };
     }
 }

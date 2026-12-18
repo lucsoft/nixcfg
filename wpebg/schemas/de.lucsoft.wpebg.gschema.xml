@@ -46,5 +46,15 @@
       <summary>Minimum short edge in pixels, or zero for any resolution</summary>
     </key>
 
+    <key name="workshop-type" type="s">
+      <default>''</default>
+      <summary>Workshop wallpaper type: Video, Scene, Web, or empty for any</summary>
+    </key>
+
+    <key name="workshop-page" type="s">
+      <default>'discover'</default>
+      <summary>The Workshop viewer page shown last: discover or installed</summary>
+    </key>
+
   </schema>
 </schemalist>

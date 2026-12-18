@@ -10,7 +10,8 @@ import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import { PREVIEW_BUS, PREVIEW_SECONDS, readProject } from './workshop.js';
+import { DesktopWindows } from './desktop-window.js';
+import { PREVIEW_BUS, PREVIEW_SECONDS, isPlayable, readProject, wallpaperEngineAssets } from './workshop.js';
 
 const EFFECT_NAME = 'wpebg';
 const PREVIEW_XML = `<node>
@@ -27,6 +28,7 @@ export default class WpeBgExtension extends Extension {
         this._settings = this.getSettings();
         this._actors = new Map();
         this._active = false;
+        this._desktop = null;
         this._preview = null;
         this._previewTimeout = 0;
         this._previewWatch = 0;
@@ -67,9 +69,9 @@ export default class WpeBgExtension extends Extension {
         this._previewBus = Gio.DBusExportedObject.wrapJSObject(PREVIEW_XML, {
             StartAsync: ([dir], invocation) => {
                 const project = GLib.path_is_absolute(dir) ? readProject(dir) : null;
-                if (!project?.video) {
+                if (!isPlayable(project)) {
                     invocation.return_dbus_error(`${PREVIEW_BUS.interface}.InvalidWallpaper`,
-                        'The wallpaper has no local video');
+                        'The wallpaper cannot be shown');
                     return;
                 }
 
@@ -104,6 +106,7 @@ export default class WpeBgExtension extends Extension {
         this._previewBus.unexport();
         this._previewBus = null;
         this._clearPreview();
+        this._stopDesktop();
 
         if (Background.BackgroundManager.prototype._createBackgroundActor ===
             this._patchedCreateActor) {
@@ -152,22 +155,55 @@ export default class WpeBgExtension extends Extension {
 
         if (dir && !project)
             console.error(`wpebg: ${dir} has no readable project.json`);
-        else if (project && !project.video)
-            console.error(`wpebg: ${project.title} is a ${project.type} wallpaper, ` +
-                'only video ones can be shown');
+        else if (project && !isPlayable(project))
+            console.error(`wpebg: ${project.title} is a ${project.type} wallpaper, which wpebg cannot show`);
 
-        this._project = project?.video ? project : null;
-        this._active = this._project !== null;
+        this._stopDesktop();
+        this._project = isPlayable(project) ? project : null;
+        this._active = Boolean(this._project?.video);
 
         if (!this._active) {
             this._detachAll();
             this._player.set_uri(null);
+            if (this._project)
+                this._startDesktop(this._project);
             return;
         }
 
         this._player.set_uri(Gio.File.new_for_path(this._project.video).get_uri());
         this._forEachBackground(a => this._attach(a));
         this._updatePaused();
+    }
+
+    // ---- web and scene wallpapers -------------------------------------------
+
+    _startDesktop(project) {
+        const bin = name => GLib.canonicalize_filename(`../../../../bin/${name}`, this.path);
+        let argv;
+        if (project.page) {
+            argv = ({ width, height }) => [bin('wpebg-web'), project.dir, `${width}`, `${height}`];
+        } else {
+            const assets = wallpaperEngineAssets();
+            if (!assets) {
+                console.error(`wpebg: ${project.title} needs the assets of Wallpaper Engine, ` +
+                    'which Wallpaper Workshop downloads with the first scene wallpaper');
+                return;
+            }
+            argv = ({ width, height }) => [bin('wpebg-scene'), '--assets-dir', assets, '--silent',
+                '--fps', '30', '--window', `0x0x${width}x${height}`, '--scaling', 'fill', project.dir];
+        }
+        this._desktop = new DesktopWindows(argv, message => {
+            console.error(`wpebg: ${project.title} — ${message}`);
+            this._stopDesktop();
+            if (this._clearPreview())
+                this._load();
+        });
+        this._updatePaused();
+    }
+
+    _stopDesktop() {
+        this._desktop?.destroy();
+        this._desktop = null;
     }
 
     // ---- attaching to the Shell's background actors ------------------------
@@ -217,6 +253,10 @@ export default class WpeBgExtension extends Extension {
     // screen's copy; the decoder stops once no screen is left to show it on,
     // or the session is locked.
     _updatePaused() {
+        if (this._desktop) {
+            for (const monitor of Main.layoutManager.monitors)
+                this._desktop.setPaused(monitor.index, this._fullscreen(monitor.index) || Main.sessionMode.isLocked);
+        }
         if (!this._active)
             return;
 

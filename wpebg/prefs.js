@@ -5,7 +5,7 @@ import Gtk from 'gi://Gtk';
 
 import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-import { itemDirectories, readProject } from './workshop.js';
+import { isPlayable, itemDirectories, readProject, wallpaperEngineAssets } from './workshop.js';
 
 export default class WpeBgPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
@@ -17,7 +17,7 @@ export default class WpeBgPreferences extends ExtensionPreferences {
         const playback = new Adw.PreferencesGroup({ title: 'Playback' });
         const pause = new Adw.SwitchRow({
             title: 'Pause while a window is fullscreen',
-            subtitle: 'Per screen; the video stops decoding once every screen is covered',
+            subtitle: 'Per screen; the wallpaper stops drawing once every screen is covered',
         });
         settings.bind('pause-fullscreen', pause, 'active', Gio.SettingsBindFlags.DEFAULT);
         playback.add(pause);
@@ -26,7 +26,7 @@ export default class WpeBgPreferences extends ExtensionPreferences {
         const workshop = new Adw.PreferencesGroup({ title: 'Steam Workshop' });
         const browse = new Adw.ActionRow({
             title: 'Browse Wallpaper Workshop',
-            subtitle: 'Find video wallpapers and open them in Steam',
+            subtitle: 'Find, download and manage wallpapers',
             activatable: true,
         });
         browse.add_suffix(new Gtk.Image({ icon_name: 'go-next-symbolic' }));
@@ -57,18 +57,20 @@ export default class WpeBgPreferences extends ExtensionPreferences {
     }
 
     _itemsGroup(settings) {
+        const assets = wallpaperEngineAssets() !== null;
+        const available = p => isPlayable(p) && (!p.scene || assets);
         const projects = itemDirectories()
             .map(readProject)
             .filter(p => p !== null)
-            .sort((a, b) => Number(b.video !== null) - Number(a.video !== null) ||
+            .sort((a, b) => Number(available(b)) - Number(available(a)) ||
                 a.title.localeCompare(b.title));
 
         const group = new Adw.PreferencesGroup({
             title: 'Wallpaper',
             description: projects.length === 0
                 ? 'No Wallpaper Engine items found. Browse the Workshop and let Steam download your subscriptions.'
-                : 'Downloaded Wallpaper Engine items. Only video wallpapers can be ' +
-                  'shown so far; scene and web ones are listed but greyed out.',
+                : 'Downloaded Wallpaper Engine items. Video, scene and web wallpapers can be shown; ' +
+                  'applications are listed but greyed out.',
         });
 
         const chosen = settings.get_string('item');
@@ -87,11 +89,12 @@ export default class WpeBgPreferences extends ExtensionPreferences {
         group.add(off);
 
         for (const project of projects) {
+            const kind = project.type.replace(/^\w/, c => c.toUpperCase());
             const row = new Adw.ActionRow({
                 title: GLib.markup_escape_text(project.title, -1),
-                subtitle: GLib.markup_escape_text(
-                    project.video ? `Video (${project.id})` : `${project.type} (unsupported)`, -1),
-                sensitive: project.video !== null,
+                subtitle: GLib.markup_escape_text(!isPlayable(project) ? `${kind} (unsupported)`
+                    : available(project) ? `${kind} (${project.id})` : `${kind} (needs Wallpaper Engine assets)`, -1),
+                sensitive: available(project),
             });
 
             const check = new Gtk.CheckButton({

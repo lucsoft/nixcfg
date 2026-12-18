@@ -92,7 +92,7 @@ export function itemDirectories({ workshopOnly = false } = {}) {
 
 // A file named by project.json, kept inside the item's own directory. The
 // manifest comes from the Workshop, which is anyone's upload.
-function inside(dir, name) {
+export function inside(dir, name) {
     if (typeof name !== 'string' || name === '' ||
         GLib.path_is_absolute(name) || name.split(/[\\/]/).includes('..'))
         return null;
@@ -102,10 +102,22 @@ function inside(dir, name) {
 }
 
 const VIDEO = /\.(mp4|webm|mkv|mov|m4v|avi)$/i;
+const PAGE = /\.html?$/i;
+
+// Scene wallpapers draw with shaders and materials from Wallpaper Engine's
+// own install. The Workshop viewer fetches it into the SteamCMD directory.
+export const wallpaperEngineDirectory = GLib.build_filenamev([steamCmdDirectory, 'wallpaper_engine']);
+
+export function wallpaperEngineAssets() {
+    const installs = [wallpaperEngineDirectory, ...steamLibraries()
+        .map(library => GLib.build_filenamev([library, 'steamapps', 'common', 'wallpaper_engine']))];
+    return installs.map(dir => GLib.build_filenamev([dir, 'assets']))
+        .find(dir => GLib.file_test(dir, GLib.FileTest.IS_DIR)) ?? null;
+}
 
 // What one item is. type is lower-cased because the manifests disagree on
-// case ("Video", "video", "scene"); video is the file to play, and only set
-// for a video item whose file is actually there.
+// case ("Video", "video", "scene"). video and page are the file to show and
+// scene says the item can be drawn; each is only set when its file is there.
 export function readProject(dir) {
     const text = readText(GLib.build_filenamev([dir, 'project.json']));
     if (text === null)
@@ -130,5 +142,12 @@ export function readProject(dir) {
         type,
         preview: inside(dir, json.preview),
         video: type === 'video' && file && VIDEO.test(file) ? file : null,
+        page: type === 'web' && file && PAGE.test(file) ? file : null,
+        scene: type === 'scene' && (inside(dir, 'scene.pkg') || file) !== null,
+        properties: json.general?.properties ?? {},
     };
+}
+
+export function isPlayable(project) {
+    return Boolean(project?.video || project?.page || project?.scene);
 }
