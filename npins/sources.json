@@ -65,6 +65,22 @@
       "unpack": true,
       "hash": "sha256-XsMHbwTwIsvGv53ffvOh1uXjt6u3FiDJWQxrCCQEXO0="
     },
+    "skwd-paper": {
+      "type": "GitRelease",
+      "repository": {
+        "type": "GitHub",
+        "owner": "liixini",
+        "repo": "skwd-wall"
+      },
+      "pre_releases": true,
+      "version_upper_bound": null,
+      "release_prefix": null,
+      "submodules": false,
+      "version": "v1.0.0-beta.29",
+      "revision": "92202807ba4edc239ef723edeed2026b832bbc62",
+      "url": "https://api.github.com/repos/liixini/skwd-wall/tarball/refs/tags/v1.0.0-beta.29",
+      "hash": "sha256-khO5Onlqfr6Gcii3Fk/n2B8bnQvIlCX9Ky3d2qSTSSY="
+    },
     "steamos-manager": {
       "type": "GitRelease",
       "repository": {

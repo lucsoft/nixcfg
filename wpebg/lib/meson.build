@@ -28,6 +28,7 @@ deps = [
   dependency('gstreamer-1.0', version: '>= 1.24'),
   dependency('gstreamer-app-1.0', version: '>= 1.24'),
   dependency('gstreamer-video-1.0', version: '>= 1.24'),
+  dependency('egl'),
 ]
 
 gnome = import('gnome')

@@ -1,4 +1,4 @@
-/* A ClutterEffect that draws a WpeBgPlayer's frames over a background actor.
+/* A ClutterEffect that draws a WpeBgSource's frames over a background actor.
  *
  * Applying the effect to MetaBackgroundActor preserves the actor's
  * MetaCullable behavior. Mutter can skip it when a window covers it.
@@ -12,7 +12,7 @@ struct _WpeBgEffect
 {
   ClutterEffect parent_instance;
 
-  WpeBgPlayer  *player;
+  WpeBgSource  *source;
   gulong        frame_id;
   gboolean      frozen;
 
@@ -27,7 +27,7 @@ struct _WpeBgEffect
 G_DEFINE_FINAL_TYPE (WpeBgEffect, wpebg_effect, CLUTTER_TYPE_EFFECT)
 
 static void
-on_frame (WpeBgPlayer *player G_GNUC_UNUSED,
+on_frame (WpeBgSource *source G_GNUC_UNUSED,
           gpointer     data)
 {
   WpeBgEffect *self = data;
@@ -65,7 +65,7 @@ wpebg_effect_paint_node (ClutterEffect           *effect,
   /* Nothing decoded yet, or no file at all: the actor's own content — the
    * ordinary wallpaper, or whatever effect comes after this one — shows
    * instead of a black screen. */
-  if (!wpebg_player_prepare (self->player))
+  if (!wpebg_source_prepare (self->source))
     {
       CLUTTER_EFFECT_CLASS (wpebg_effect_parent_class)->paint_node (effect, node,
                                                                    paint_context,
@@ -82,7 +82,7 @@ wpebg_effect_paint_node (ClutterEffect           *effect,
   /* Cover, the way Wallpaper Engine fills a screen: scaled until both
    * sides are filled, the overhang cropped evenly. The actor's own aspect
    * is the monitor's, at full size and as a workspace thumbnail alike. */
-  aspect = wpebg_player_get_aspect (self->player);
+  aspect = wpebg_source_get_aspect (self->source);
   if (width / height > aspect)
     {
       ratio = aspect / (width / height);
@@ -97,7 +97,7 @@ wpebg_effect_paint_node (ClutterEffect           *effect,
     }
 
   /* No chain-up: the video replaces the actor's content. */
-  video_node = clutter_pipeline_node_new (wpebg_player_get_pipeline (self->player));
+  video_node = clutter_pipeline_node_new (wpebg_source_get_pipeline (self->source));
   clutter_paint_node_add_child (node, video_node);
   clutter_paint_node_add_texture_rectangle (video_node,
                                             &(ClutterActorBox) { 0.0f, 0.0f, width, height },
@@ -119,9 +119,9 @@ wpebg_effect_dispose (GObject *object)
 {
   WpeBgEffect *self = WPEBG_EFFECT (object);
 
-  if (self->player != NULL)
-    g_clear_signal_handler (&self->frame_id, self->player);
-  g_clear_object (&self->player);
+  if (self->source != NULL)
+    g_clear_signal_handler (&self->frame_id, self->source);
+  g_clear_object (&self->source);
 
   G_OBJECT_CLASS (wpebg_effect_parent_class)->dispose (object);
 }
@@ -144,19 +144,19 @@ wpebg_effect_init (WpeBgEffect *self G_GNUC_UNUSED)
 }
 
 WpeBgEffect *
-wpebg_effect_new (WpeBgPlayer *player)
+wpebg_effect_new (WpeBgSource *source)
 {
   WpeBgEffect *self;
 
-  g_return_val_if_fail (WPEBG_IS_PLAYER (player), NULL);
+  g_return_val_if_fail (WPEBG_IS_SOURCE (source), NULL);
 
   /* ClutterActorMeta is initially unowned. Handing GJS a floating
    * reference under (transfer full) leaves it and Clutter both believing
    * they own the one reference there is, and the effect is finalized while
    * still on the actor. */
   self = g_object_ref_sink (g_object_new (WPEBG_TYPE_EFFECT, NULL));
-  self->player = g_object_ref (player);
-  self->frame_id = g_signal_connect (player, "frame",
+  self->source = g_object_ref (source);
+  self->frame_id = g_signal_connect (source, "frame",
                                      G_CALLBACK (on_frame), self);
 
   return self;

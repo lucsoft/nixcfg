@@ -90,6 +90,16 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   `npins update ardia` the build fails once with the new hash — paste it in.
   Check the CLI tarball inside the AppImage still works too: it changed
   from Python to a Bun executable in 0.2.51, and patchelf breaks those.
+- **`skwd-paper`** — skwd-paper, the Vulkan renderer wpebg draws Wallpaper
+  Engine scenes with, which no channel carries. A release pin on
+  `liixini/skwd-wall` with `pre_releases: true`, since every release so far
+  is a beta. Like `ardia`, nothing builds from the pinned source:
+  `wpebg/skwd-paper.nix` takes its `version` and downloads that release's
+  prebuilt tarball, whose hash is a literal there, so after
+  `npins update skwd-paper` the build fails once with the new hash. wpebg
+  speaks skwd-paper's internal Plasma frame protocol
+  (`wpebg/lib/src/wpebg-stream.c`), so check a scene still draws after
+  moving the pin.
 
 `nix.nixPath` in `configuration.nix` aims `<nixpkgs>` at the same pin, because
 that path is what standalone Home Manager builds against.

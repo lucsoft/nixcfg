@@ -64,7 +64,11 @@ struct _WpeBgPlayer
   guint         notify_id;
 };
 
-G_DEFINE_FINAL_TYPE (WpeBgPlayer, wpebg_player, G_TYPE_OBJECT)
+static void wpebg_player_source_init (WpeBgSourceInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE (WpeBgPlayer, wpebg_player, G_TYPE_OBJECT,
+                               G_IMPLEMENT_INTERFACE (WPEBG_TYPE_SOURCE,
+                                                      wpebg_player_source_init))
 
 enum
 {
@@ -679,4 +683,12 @@ wpebg_player_get_aspect (WpeBgPlayer *self)
   g_return_val_if_fail (WPEBG_IS_PLAYER (self), 1.0f);
 
   return self->aspect;
+}
+
+static void
+wpebg_player_source_init (WpeBgSourceInterface *iface)
+{
+  iface->prepare = (gboolean (*) (WpeBgSource *)) wpebg_player_prepare;
+  iface->get_pipeline = (CoglPipeline *(*) (WpeBgSource *)) wpebg_player_get_pipeline;
+  iface->get_aspect = (float (*) (WpeBgSource *)) wpebg_player_get_aspect;
 }

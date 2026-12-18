@@ -1,10 +1,14 @@
 lib_sources = [
+  'wpebg-source.c',
   'wpebg-player.c',
+  'wpebg-stream.c',
   'wpebg-effect.c',
 ]
 
 lib_headers = [
+  'wpebg-source.h',
   'wpebg-player.h',
+  'wpebg-stream.h',
   'wpebg-effect.h',
 ]
 

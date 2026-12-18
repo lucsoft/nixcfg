@@ -29,7 +29,7 @@ let
   };
 
   # Wallpaper Engine video wallpapers, decoded in the Shell; `gi://WpeBg`.
-  wpebg = pkgs.callPackage ./wpebg { };
+  wpebg = pkgs.callPackage ./wpebg { skwdPin = sources.skwd-paper; };
 
   epic-games-launcher = pkgs.callPackage ./epic-games-launcher { };
 

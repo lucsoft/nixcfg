@@ -1,4 +1,4 @@
-/* A ClutterEffect that draws a WpeBgPlayer's frames over a background actor.
+/* A ClutterEffect that draws a WpeBgSource's frames over a background actor.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -7,7 +7,7 @@
 
 #include <clutter/clutter.h>
 
-#include "wpebg-player.h"
+#include "wpebg-source.h"
 
 G_BEGIN_DECLS
 
@@ -17,11 +17,12 @@ G_DECLARE_FINAL_TYPE (WpeBgEffect, wpebg_effect, WPEBG, EFFECT, ClutterEffect)
 
 /**
  * wpebg_effect_new:
- * @player: the player whose frames this draws; many effects share one
+ * @source: the player or stream whose frames this draws; many effects
+ *   share one
  *
  * Returns: (transfer full): the effect
  */
-WpeBgEffect *wpebg_effect_new (WpeBgPlayer *player);
+WpeBgEffect *wpebg_effect_new (WpeBgSource *source);
 
 /* A frozen effect keeps showing its last frame and stops asking for
  * repaints — for a monitor a fullscreen window covers. */

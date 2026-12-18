@@ -6,42 +6,54 @@ Workshop item of app 431960, video, scene or web — as the desktop background.
 ## Why inside the Shell
 
 Wallpaper Engine has no Linux build, and the Linux reimplementations do not
-reach a GNOME desktop on their own: linux-wallpaperengine draws through
-`wlr-layer-shell`, which Mutter does not implement, and the KDE plugin is a
-Plasma wallpaper plugin. For videos, wpebg adds an effect to
-`Meta.BackgroundActor` inside the compositor process. Mutter can still cull
-the background behind windows.
+reach a GNOME desktop on their own: linux-wallpaperengine and skwd-paper
+draw through `wlr-layer-shell`, which Mutter does not implement, and the KDE
+plugins are Plasma wallpaper plugins. So wpebg adds an effect to
+`Meta.BackgroundActor` inside the compositor process, and the wallpaper is
+the background itself wherever the Shell draws one: the desktop, the
+workspaces in the overview, blurred panels. Mutter can still cull the
+background behind windows.
 
-## Scene and web wallpapers
+## Video and scene wallpapers
 
-These draw in a helper process, one per monitor, which the Shell starts with
-`Meta.WaylandClient`. That lets the extension recognise the helper's window
-and make it a desktop window (`Meta.WindowType.DESKTOP`): below all windows,
-on every workspace, outside the window lists and the overview. Its size is
-set when the window is created, before the first configure; set later, GTK
-has already sized itself to the work area.
+Both draw through that effect (`lib/`, `gi://WpeBg`):
+
+- **Video**: decoded by GStreamer inside the Shell, uploaded as two planes.
+- **Scene**: rendered by skwd-paper with Vulkan, in its own process, so a
+  scene that crashes it does not take the Shell along. Its Plasma presenter
+  (`present-plasma`) hands over three slots of GPU memory with a semaphore
+  each; `WpeBg.Stream` imports them into the Shell's GL context
+  (`EXT_memory_object_fd`, then an EGLImage that Cogl can wrap) and
+  releases a slot once a fence says the GPU is done reading it. No frame is
+  copied. The protocol is internal to skwd-paper, so a release that moves
+  the pin can break it; `lib/src/wpebg-stream.c` describes what it expects.
+
+  Scenes draw with shaders and materials from Wallpaper Engine's own
+  `assets`, so the first scene download in the viewer also installs
+  Wallpaper Engine (Windows build, about 700 MB to download) next to the
+  SteamCMD data. If the renderer stops, the ordinary background stays and
+  the journal names the scene.
+
+One video or scene serves every monitor, cropped to each.
+
+## Web wallpapers
+
+`wpebg-web`, a WebKitGTK view, runs as a helper process, one per monitor,
+which the Shell starts with `Meta.WaylandClient`. That lets the extension
+recognise the helper's window and make it a desktop window
+(`Meta.WindowType.DESKTOP`): below all windows, on every workspace, outside
+the window lists and the overview. Its size is set when the window is
+created, before the first configure; set later, GTK has already sized
+itself to the work area.
 
 The window itself is transparent. Each `Meta.BackgroundActor` of its monitor
-gets a `Clutter.Clone` of it, sized to the actor, so the wallpaper is drawn
-wherever the Shell draws a background: the desktop, the workspaces in the
-overview, blurred panels. The frames reach the Shell as Wayland buffers, the
-same way as any window's, so the helper can crash without taking the Shell
-along.
+gets a `Clutter.Clone` of it, sized to the actor, so the page shows wherever
+the background does, the same as the effect.
 
-- **Web**: `wpebg-web`, a WebKitGTK view. The page reaches only its own item
-  directory, through a `wpebg-item://` scheme rather than `file://`, since
-  Workshop pages are anyone's upload. The page API gets the item's default
-  properties; audio and media listeners never fire. Links open in the
-  browser, and only on a click.
-- **Scene**: linux-wallpaperengine in window mode. Scenes draw with shaders
-  and materials from Wallpaper Engine's own `assets`, so the first scene
-  download in the viewer also installs Wallpaper Engine (Windows build,
-  about 700 MB to download) next to the SteamCMD data. Scenes look only as
-  good as linux-wallpaperengine renders them; Puppet Warp, for one, is
-  missing, and some scenes stop it outright. A patch hides the children of
-  hidden layers, as Wallpaper Engine does; without it, scenes that switch
-  between variants of a figure draw all of them. Then the ordinary background
-  stays and the journal names the scene.
+The page reaches only its own item directory, through a `wpebg-item://`
+scheme rather than `file://`, since Workshop pages are anyone's upload. The
+page API gets the item's default properties; audio and media listeners
+never fire. Links open in the browser, and only on a click.
 
 A fullscreen window stops (`SIGSTOP`) the helper of its monitor. The window
 and its last frame stay where they are, and the helper continues on
@@ -137,8 +149,10 @@ cropped evenly. Audio is never decoded.
 
 ## Pausing
 
-Per screen, a fullscreen window freezes that screen's copy. The decoder
-pauses once every screen is covered, and while the session is locked.
+Per screen, a fullscreen window freezes that screen's copy. The decoder or
+the scene renderer pauses once every screen is covered, and while the
+session is locked. A scene renderer whose frames nobody draws also stops
+on its own: it waits for a released slot, and only a paint releases one.
 
 ## Testing
 

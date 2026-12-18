@@ -1,4 +1,4 @@
-// Web and scene wallpapers draw in a helper process, one per monitor. The
+// Web wallpapers draw in a helper process, one per monitor. The
 // Shell starts each as its own Wayland client, so it can tell the helper's
 // window apart. That window is only the source: it stays invisible below
 // everything, and every background actor of its monitor shows a clone of

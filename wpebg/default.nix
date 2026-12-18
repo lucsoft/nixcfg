@@ -17,7 +17,7 @@
 , writeShellScript
 , vte-gtk4
 , webkitgtk_6_0
-, linux-wallpaperengine
+, skwdPin
 , gst_all_1
 }:
 
@@ -27,11 +27,7 @@ let
   # The player and the effect, in C, reached from extension.js as
   # `gi://WpeBg`. Passthru so home.nix can put it on GI_TYPELIB_PATH.
   girLib = callPackage ./lib { };
-  # Children of a hidden object stay hidden, as in Wallpaper Engine; scenes
-  # that switch between variants of a figure otherwise draw both.
-  sceneRenderer = linux-wallpaperengine.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./linux-wallpaperengine-hidden-parents.patch ];
-  });
+  sceneRenderer = callPackage ./skwd-paper.nix { inherit skwdPin; };
   steamcmdRooted = steamcmd.override { steamRoot = "$WPEBG_STEAMCMD_ROOT"; };
   # Steam drops a second session of the same account from the same local
   # address ("Session Replaced"), which logged the desktop client off. A
@@ -80,12 +76,13 @@ stdenvNoCC.mkDerivation {
       ${lib.optionalString stdenvNoCC.hostPlatform.isx86_64 "--set WPEBG_STEAMCMD ${downloadClient}"} \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/workshop-store.js"
     # The renderers for web and scene wallpapers; the extension finds them
-    # next to its own directory.
+    # next to its own directory. skwd-paper finds its Vulkan half next to
+    # the link's target.
     makeWrapper ${lib.getExe gjs} "$out/bin/wpebg-web" \
       "''${gappsWrapperArgs[@]}" \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/web.js"
-    ln -s ${lib.getExe sceneRenderer} "$out/bin/wpebg-scene"
+    ln -s ${sceneRenderer}/bin/skwd-paper-v2 "$out/bin/wpebg-scene"
     substituteInPlace "$out/share/applications/de.lucsoft.wpebg.Workshop.desktop" \
       --replace-fail "Exec=wpebg-workshop" "Exec=$out/bin/wpebg-workshop"
   '';
@@ -96,7 +93,7 @@ stdenvNoCC.mkDerivation {
   };
 
   meta = {
-    description = "Plays a Wallpaper Engine video wallpaper as the GNOME desktop background";
+    description = "Shows a Wallpaper Engine wallpaper as the GNOME desktop background";
     platforms = lib.platforms.linux;
   };
 }

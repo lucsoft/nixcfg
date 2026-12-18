@@ -8,6 +8,8 @@
 #include <glib-object.h>
 #include <cogl/cogl.h>
 
+#include "wpebg-source.h"
+
 G_BEGIN_DECLS
 
 #define WPEBG_TYPE_PLAYER (wpebg_player_get_type ())

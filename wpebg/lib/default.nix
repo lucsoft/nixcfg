@@ -1,5 +1,6 @@
-# The native half of wpebg: a GStreamer player and the ClutterEffect that
-# draws its frames, reached from the extension as `gi://WpeBg`. Called from
+# The native half of wpebg: a GStreamer player, a stream of GPU frames from
+# the scene renderer, and the ClutterEffect that draws either, reached from
+# the extension as `gi://WpeBg`. Called from
 # ../default.nix, which carries it through as passthru.girLib.
 #
 # Native because a frame is several megabytes, and that is not something to
@@ -85,7 +86,7 @@ stdenv.mkDerivation {
   env.NIX_LDFLAGS = "-rpath ${mutter}/lib/mutter-51";
 
   meta = {
-    description = "WpeBg.Player and WpeBg.Effect, the video wallpaper's native half";
+    description = "WpeBg.Player, WpeBg.Stream and WpeBg.Effect, wpebg's native half";
     platforms = lib.platforms.linux;
   };
 }

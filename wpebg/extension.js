@@ -2,8 +2,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 
-// The player and the effect, in C. home.nix puts the typelib on
-// GI_TYPELIB_PATH, which the Shell only reads at login.
+// The player, the scene stream and the effect, in C. home.nix puts the
+// typelib on GI_TYPELIB_PATH, which the Shell only reads at login.
 import WpeBg from 'gi://WpeBg';
 
 import * as Background from 'resource:///org/gnome/shell/ui/background.js';
@@ -27,7 +27,7 @@ export default class WpeBgExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._actors = new Map();
-        this._active = false;
+        this._source = null;
         this._desktop = null;
         this._preview = null;
         this._previewTimeout = 0;
@@ -35,9 +35,17 @@ export default class WpeBgExtension extends Extension {
 
         const context = global.stage.context.get_backend().get_cogl_context();
         this._player = WpeBg.Player.new(context);
-        this._errorId = this._player.connect('error', (_p, message) => {
-            console.error(`wpebg: ${this._project?.title ?? '?'} — ${message}`);
-            if (this._clearPreview())
+        this._stream = WpeBg.Stream.new(context);
+        this._errorIds = [this._player, this._stream].map(source =>
+            source.connect('error', (_s, message) => {
+                console.error(`wpebg: ${this._project?.title ?? '?'} — ${message}`);
+                if (this._clearPreview())
+                    this._load();
+                else if (source === this._stream)
+                    this._detachAll();
+            }));
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
+            if (this._source === this._stream)
                 this._load();
         });
 
@@ -120,13 +128,16 @@ export default class WpeBgExtension extends Extension {
         global.display.disconnect(this._displayId);
         Main.sessionMode.disconnect(this._sessionId);
 
+        Main.layoutManager.disconnect(this._monitorsId);
         this._detachAll();
 
-        // Stopping is what lets go of the decoder and the file; dropping the
-        // last reference does the rest.
+        // Stopping is what lets go of the decoder, the renderer and the
+        // file; dropping the last reference does the rest.
         this._player.set_uri(null);
-        this._player.disconnect(this._errorId);
-        this._player = null;
+        this._stream.stop();
+        this._player.disconnect(this._errorIds[0]);
+        this._stream.disconnect(this._errorIds[1]);
+        this._player = this._stream = null;
 
         this._settings = null;
         this._project = null;
@@ -159,39 +170,67 @@ export default class WpeBgExtension extends Extension {
             console.error(`wpebg: ${project.title} is a ${project.type} wallpaper, which wpebg cannot show`);
 
         this._stopDesktop();
+        this._detachAll();
         this._project = isPlayable(project) ? project : null;
-        this._active = Boolean(this._project?.video);
+        this._source = null;
 
-        if (!this._active) {
-            this._detachAll();
-            this._player.set_uri(null);
-            if (this._project)
-                this._startDesktop(this._project);
-            return;
-        }
+        const video = this._project?.video;
+        this._player.set_uri(video ? Gio.File.new_for_path(video).get_uri() : null);
+        if (video)
+            this._source = this._player;
 
-        this._player.set_uri(Gio.File.new_for_path(this._project.video).get_uri());
+        this._stream.stop();
+        if (this._project?.scene && this._startScene(this._project))
+            this._source = this._stream;
+
+        if (this._project?.page)
+            this._startDesktop(this._project);
+
         this._forEachBackground(a => this._attach(a));
         this._updatePaused();
     }
 
-    // ---- web and scene wallpapers -------------------------------------------
+    // ---- scene wallpapers ----------------------------------------------------
+
+    // skwd-paper renders the scene with Vulkan and hands over GPU frames,
+    // which WpeBg.Stream draws like the video's. One stream at the largest
+    // monitor's size serves every monitor, cropped to each like a video.
+    _startScene(project) {
+        const assets = wallpaperEngineAssets();
+        if (!assets) {
+            console.error(`wpebg: ${project.title} needs the assets of Wallpaper Engine, ` +
+                'which Wallpaper Workshop downloads with the first scene wallpaper');
+            return false;
+        }
+        const largest = Main.layoutManager.monitors.reduce((a, b) =>
+            b.width * b.height * b.geometry_scale ** 2 > a.width * a.height * a.geometry_scale ** 2 ? b : a);
+        const physical = `${Math.round(largest.width * largest.geometry_scale)}x` +
+            `${Math.round(largest.height * largest.geometry_scale)}`;
+        const assignment = JSON.stringify({
+            outputs: ['wpebg'],
+            source: { kind: 'we', path: project.dir },
+            mute: true,
+        });
+        try {
+            return this._stream.start([this._bin('wpebg-scene'), 'present-plasma',
+                '--assignment', assignment, '--stream-size', physical, '--stream-fps', '30',
+                '--stream-fd', '3', '--stream-logical', `${largest.width}x${largest.height}`,
+                '--stream-output', 'wpebg'], [`SKWD_WE_ASSETS=${assets}`]);
+        } catch (error) {
+            console.error(`wpebg: ${project.title} — ${error.message}`);
+            return false;
+        }
+    }
+
+    _bin(name) {
+        return GLib.canonicalize_filename(`../../../../bin/${name}`, this.path);
+    }
+
+    // ---- web wallpapers -------------------------------------------------------
 
     _startDesktop(project) {
-        const bin = name => GLib.canonicalize_filename(`../../../../bin/${name}`, this.path);
-        let argv;
-        if (project.page) {
-            argv = ({ width, height }) => [bin('wpebg-web'), project.dir, `${width}`, `${height}`];
-        } else {
-            const assets = wallpaperEngineAssets();
-            if (!assets) {
-                console.error(`wpebg: ${project.title} needs the assets of Wallpaper Engine, ` +
-                    'which Wallpaper Workshop downloads with the first scene wallpaper');
-                return;
-            }
-            argv = ({ width, height }) => [bin('wpebg-scene'), '--assets-dir', assets, '--silent',
-                '--fps', '30', '--window', `0x0x${width}x${height}`, '--scaling', 'fill', project.dir];
-        }
+        const argv = ({ width, height }) =>
+            [this._bin('wpebg-web'), project.dir, `${width}`, `${height}`];
         this._desktop = new DesktopWindows(argv, message => {
             console.error(`wpebg: ${project.title} — ${message}`);
             this._stopDesktop();
@@ -211,10 +250,10 @@ export default class WpeBgExtension extends Extension {
 
     _attach(actor) {
         this._desktop?.attach(actor);
-        if (!this._active || this._actors.has(actor))
+        if (!this._source || this._actors.has(actor))
             return;
 
-        const effect = WpeBg.Effect.new(this._player);
+        const effect = WpeBg.Effect.new(this._source);
 
         actor.add_effect_with_name(EFFECT_NAME, effect);
         this._freeze(actor, effect);
@@ -251,15 +290,15 @@ export default class WpeBgExtension extends Extension {
         effect.set_frozen(this._fullscreen(actor.monitor));
     }
 
-    // One video for every monitor, so a game on one screen freezes only that
-    // screen's copy; the decoder stops once no screen is left to show it on,
-    // or the session is locked.
+    // One video or scene for every monitor, so a game on one screen freezes
+    // only that screen's copy; the decoder or renderer stops once no screen
+    // is left to show it on, or the session is locked.
     _updatePaused() {
         if (this._desktop) {
             for (const monitor of Main.layoutManager.monitors)
                 this._desktop.setPaused(monitor.index, this._fullscreen(monitor.index) || Main.sessionMode.isLocked);
         }
-        if (!this._active)
+        if (!this._source)
             return;
 
         for (const actor of this._actors.keys()) {
@@ -272,6 +311,6 @@ export default class WpeBgExtension extends Extension {
         const covered = monitors.length > 0 &&
             monitors.every(m => this._fullscreen(m.index));
 
-        this._player.set_playing(!covered && !Main.sessionMode.isLocked);
+        this._source.set_playing(!covered && !Main.sessionMode.isLocked);
     }
 }
