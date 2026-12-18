@@ -20,7 +20,21 @@
   wayland,
   libdrm,
   vulkan-loader,
-  xorg,
+  libx11,
+  libxcb,
+  libxext,
+  libxrender,
+  libxi,
+  libxfixes,
+  libxrandr,
+  libxcursor,
+  libice,
+  libsm,
+  libxcb-wm,
+  libxcb-image,
+  libxcb-keysyms,
+  libxcb-render-util,
+  libxcb-cursor,
 }:
 
 let
@@ -38,10 +52,9 @@ stdenv.mkDerivation rec {
   buildInputs = [
     stdenv.cc.cc.lib libGL libxkbcommon fontconfig freetype dbus glib zlib zstd krb5 wayland
     libdrm vulkan-loader
-  ] ++ (with xorg; [
-    libX11 libxcb libXext libXrender libXi libXfixes libXrandr libXcursor libICE libSM
-    xcbutilwm xcbutilimage xcbutilkeysyms xcbutilrenderutil xcbutilcursor
-  ]);
+    libx11 libxcb libxext libxrender libxi libxfixes libxrandr libxcursor libice libsm
+    libxcb-wm libxcb-image libxcb-keysyms libxcb-render-util libxcb-cursor
+  ];
   # Qt plugins for platforms this machine does not use (eglfs, linuxfb, vnc, ...) want libraries
   # nothing here provides; the xcb and wayland ones do resolve.
   autoPatchelfIgnoreMissingDeps = true;
