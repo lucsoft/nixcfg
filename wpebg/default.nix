@@ -27,6 +27,11 @@ let
   # The player and the effect, in C, reached from extension.js as
   # `gi://WpeBg`. Passthru so home.nix can put it on GI_TYPELIB_PATH.
   girLib = callPackage ./lib { };
+  # Children of a hidden object stay hidden, as in Wallpaper Engine; scenes
+  # that switch between variants of a figure otherwise draw both.
+  sceneRenderer = linux-wallpaperengine.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./linux-wallpaperengine-hidden-parents.patch ];
+  });
   steamcmdRooted = steamcmd.override { steamRoot = "$WPEBG_STEAMCMD_ROOT"; };
   # Steam drops a second session of the same account from the same local
   # address ("Session Replaced"), which logged the desktop client off. A
@@ -80,7 +85,7 @@ stdenvNoCC.mkDerivation {
       "''${gappsWrapperArgs[@]}" \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/web.js"
-    ln -s ${lib.getExe linux-wallpaperengine} "$out/bin/wpebg-scene"
+    ln -s ${lib.getExe sceneRenderer} "$out/bin/wpebg-scene"
     substituteInPlace "$out/share/applications/de.lucsoft.wpebg.Workshop.desktop" \
       --replace-fail "Exec=wpebg-workshop" "Exec=$out/bin/wpebg-workshop"
   '';

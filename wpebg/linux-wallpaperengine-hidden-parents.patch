@@ -1,0 +1,78 @@
+--- a/src/WallpaperEngine/Render/CObject.cpp	2026-12-18 18:52:49.636013969 +0100
++++ b/src/WallpaperEngine/Render/CObject.cpp	2026-12-18 18:52:58.170450222 +0100
+@@ -18,4 +18,19 @@
+ 
+ int CObject::getId () const { return this->m_object.id; }
+ 
+-const Object& CObject::getObject () const { return this->m_object; }
+\ Kein Zeilenumbruch am Dateiende.
++const Object& CObject::getObject () const { return this->m_object; }
++
++bool CObject::isHiddenByParent () const {
++    const Object* current = &this->m_object;
++    for (int depth = 0; depth < 32 && current->parent.has_value (); depth++) {
++	const auto* parent = this->m_scene.getObject (current->parent.value ());
++	if (parent == nullptr) {
++	    return false;
++	}
++	current = &parent->getObject ();
++	if (current->groupVisible != nullptr && !current->groupVisible->value->getBool ()) {
++	    return true;
++	}
++    }
++    return false;
++}
+\ Kein Zeilenumbruch am Dateiende.
+--- a/src/WallpaperEngine/Render/CObject.h	2026-12-18 18:52:49.628902726 +0100
++++ b/src/WallpaperEngine/Render/CObject.h	2026-12-18 18:52:58.170304565 +0100
+@@ -23,6 +23,8 @@
+     [[nodiscard]] const AssetLocator& getAssetLocator () const;
+     [[nodiscard]] int getId () const;
+     [[nodiscard]] const Object& getObject () const;
++    /** Wallpaper Engine hides an object along with any hidden parent */
++    [[nodiscard]] bool isHiddenByParent () const;
+ 
+ private:
+     Wallpapers::CScene& m_scene;
+--- a/src/WallpaperEngine/Render/Objects/CImage.cpp	2026-12-18 18:52:49.642665526 +0100
++++ b/src/WallpaperEngine/Render/Objects/CImage.cpp	2026-12-18 18:52:58.170990692 +0100
+@@ -852,7 +852,7 @@
+ }
+ 
+ bool CImage::shouldRenderFinalPass (bool isLastPass) const {
+-    if (!isLastPass || !this->getImage ().visible->value->getBool ()) {
++    if (!isLastPass || !this->getImage ().visible->value->getBool () || this->isHiddenByParent ()) {
+ 	return false;
+     }
+ 
+@@ -912,7 +912,7 @@
+ 	return;
+     }
+ 
+-    if (!this->getImage ().visible->value->getBool ()) {
++    if (!this->getImage ().visible->value->getBool () || this->isHiddenByParent ()) {
+ 	return;
+     }
+ 
+--- a/src/WallpaperEngine/Render/Objects/CParticle.cpp	2026-12-18 18:52:49.656615322 +0100
++++ b/src/WallpaperEngine/Render/Objects/CParticle.cpp	2026-12-18 18:52:58.171313250 +0100
+@@ -170,7 +170,7 @@
+ }
+ 
+ void CParticle::render () {
+-    if (!m_initialized || !m_particle.visible->value->getBool ()) {
++    if (!m_initialized || !m_particle.visible->value->getBool () || this->isHiddenByParent ()) {
+ 	return;
+     }
+ 
+--- a/src/WallpaperEngine/Render/Objects/CText.cpp	2026-12-18 18:52:49.649645950 +0100
++++ b/src/WallpaperEngine/Render/Objects/CText.cpp	2026-12-18 18:52:58.171159022 +0100
+@@ -374,7 +374,7 @@
+     if (!m_valid) {
+ 	return;
+     }
+-    if (!m_text.visible->value->getBool ()) {
++    if (!m_text.visible->value->getBool () || this->isHiddenByParent ()) {
+ 	return;
+     }
+ 
