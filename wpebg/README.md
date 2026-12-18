@@ -21,6 +21,13 @@ on every workspace, outside the window lists and the overview. Its size is
 set when the window is created, before the first configure; set later, GTK
 has already sized itself to the work area.
 
+The window itself is transparent. Each `Meta.BackgroundActor` of its monitor
+gets a `Clutter.Clone` of it, sized to the actor, so the wallpaper is drawn
+wherever the Shell draws a background: the desktop, the workspaces in the
+overview, blurred panels. The frames reach the Shell as Wayland buffers, the
+same way as any window's, so the helper can crash without taking the Shell
+along.
+
 - **Web**: `wpebg-web`, a WebKitGTK view. The page reaches only its own item
   directory, through a `wpebg-item://` scheme rather than `file://`, since
   Workshop pages are anyone's upload. The page API gets the item's default
@@ -31,7 +38,9 @@ has already sized itself to the work area.
   download in the viewer also installs Wallpaper Engine (Windows build,
   about 700 MB to download) next to the SteamCMD data. Scenes look only as
   good as linux-wallpaperengine renders them; Puppet Warp, for one, is
-  missing, and some scenes stop it outright. Then the ordinary background
+  missing, and some scenes stop it outright. A patch hides the children of
+  hidden layers, as Wallpaper Engine does; without it, scenes that switch
+  between variants of a figure draw all of them. Then the ordinary background
   stays and the journal names the scene.
 
 A fullscreen window stops (`SIGSTOP`) the helper of its monitor. The window

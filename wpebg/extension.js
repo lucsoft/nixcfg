@@ -198,6 +198,7 @@ export default class WpeBgExtension extends Extension {
             if (this._clearPreview())
                 this._load();
         });
+        this._forEachBackground(a => this._desktop.attach(a));
         this._updatePaused();
     }
 
@@ -209,6 +210,7 @@ export default class WpeBgExtension extends Extension {
     // ---- attaching to the Shell's background actors ------------------------
 
     _attach(actor) {
+        this._desktop?.attach(actor);
         if (!this._active || this._actors.has(actor))
             return;
 
