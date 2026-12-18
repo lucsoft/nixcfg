@@ -10,7 +10,7 @@ import Pango from 'gi://Pango';
 import Soup from 'gi://Soup?version=3.0';
 import Vte from 'gi://Vte?version=3.91';
 
-import { APP_ID, itemDirectories, readProject, steamCmdDirectory } from './workshop.js';
+import { APP_ID, PREVIEW_BUS, PREVIEW_SECONDS, itemDirectories, readProject, steamCmdDirectory } from './workshop.js';
 
 const COMMUNITY = 'https://steamcommunity.com';
 const SORTS = [
@@ -27,6 +27,7 @@ const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' })
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
 Gio._promisify(Gio.OutputStream.prototype, 'write_all_async');
+Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(GdkPixbuf.PixbufAnimation, 'new_from_stream_async', 'new_from_stream_finish');
 
 const WorkshopPreview = GObject.registerClass(class WorkshopPreview extends Gtk.Picture {
@@ -198,6 +199,8 @@ class WorkshopWindow {
         this.window.connect('close-request', () => {
             this.request?.cancel();
             this.clearFilterReload();
+            if (this.desktopPreview)
+                this.stopDesktopPreview();
             this.settings.disconnect(changed);
             return false;
         });
@@ -641,8 +644,9 @@ class WorkshopWindow {
         }
         body.append(metadata);
 
-        const actions = new Gtk.Box({
-            spacing: 8, margin_top: 8, margin_bottom: 12, margin_start: 20, margin_end: 20,
+        const actions = new Adw.WrapBox({
+            child_spacing: 8, line_spacing: 8,
+            margin_top: 8, margin_bottom: 12, margin_start: 20, margin_end: 20,
         });
         let remoteMedia = null;
         const request = new Gio.Cancellable();
@@ -654,6 +658,12 @@ class WorkshopWindow {
                 this.preview(item, image.paintable, source);
         });
         actions.append(previewButton);
+        const desktop = new Gtk.Button({
+            label: 'Preview on Desktop', visible: false,
+            tooltip_text: `Temporarily show this video on your desktop for ${PREVIEW_SECONDS} seconds`,
+        });
+        desktop.connect('clicked', () => this.previewDesktop(id, desktop));
+        actions.append(desktop);
         const steam = new Gtk.Button({ label: 'Steam Workshop' });
         steam.connect('clicked', () => this.openInSteam(id));
         actions.append(steam);
@@ -681,6 +691,7 @@ class WorkshopWindow {
             const project = this.installed.get(id);
             const active = project?.dir === this.settings.get_string('item');
             previewButton.visible = Boolean(project?.video || remoteMedia);
+            desktop.visible = Boolean(project?.video);
             download.visible = Boolean(STEAMCMD) && !project;
             apply.visible = Boolean(project);
             apply.sensitive = !active;
@@ -710,6 +721,48 @@ class WorkshopWindow {
             });
         }
         dialog.present(this.window);
+    }
+
+    desktopPreviewCall(method, params = null) {
+        return Gio.DBus.session.call(PREVIEW_BUS.name, PREVIEW_BUS.path, PREVIEW_BUS.interface,
+            method, params, null, Gio.DBusCallFlags.NONE, 3000, null);
+    }
+
+    async previewDesktop(id, button) {
+        this.refreshInstalled();
+        const project = this.installed.get(id);
+        if (!project?.video)
+            return;
+
+        button.sensitive = false;
+        try {
+            await this.desktopPreviewCall('Start', new GLib.Variant('(s)', [project.dir]));
+            this.desktopPreview?.dismiss();
+            const toast = new Adw.Toast({
+                title: `Desktop preview lasts ${PREVIEW_SECONDS} seconds`,
+                button_label: 'End Preview', timeout: PREVIEW_SECONDS,
+            });
+            toast.connect('button-clicked', () => this.stopDesktopPreview());
+            toast.connect('dismissed', () => {
+                if (this.desktopPreview === toast)
+                    this.desktopPreview = null;
+            });
+            this.desktopPreview = toast;
+            this.overlay.add_toast(toast);
+            this.window.minimize();
+        } catch (error) {
+            const restart = error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD) ||
+                error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_OBJECT);
+            this.overlay.add_toast(new Adw.Toast({
+                title: restart ? 'Sign out and back in to enable desktop previews' : 'Could not preview the wallpaper on the desktop',
+            }));
+        } finally {
+            button.sensitive = true;
+        }
+    }
+
+    stopDesktopPreview() {
+        this.desktopPreviewCall('Stop').catch(error => console.warn(error.message));
     }
 
     async findPreviewMedia(item, request) {
@@ -1088,6 +1141,12 @@ app.connect('startup', () => {
             padding: 4px 8px;
             font-size: .85em;
             font-weight: bold;
+            opacity: 0;
+            transition: opacity 160ms ease;
+        }
+        button.workshop-card:hover .workshop-approved,
+        button.workshop-card:focus-visible .workshop-approved {
+            opacity: 1;
         }
     `);
     Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);

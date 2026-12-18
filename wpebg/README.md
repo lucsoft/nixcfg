@@ -28,6 +28,8 @@ Browsing requires an internet connection.
 
 Select a wallpaper to see its uncropped image and details. **Preview** appears
 for downloaded videos and listings with animated or video previews on Steam.
+For a downloaded video, **Preview on Desktop** shows it on the GNOME
+background for 15 seconds. The selected wallpaper returns automatically.
 On x86-64,
 **Download** runs Valve's SteamCMD inside the viewer. Use the Steam account
 that owns Wallpaper Engine. The viewer shows password and Steam Guard

@@ -10,24 +10,40 @@ import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import { readProject } from './workshop.js';
+import { PREVIEW_BUS, PREVIEW_SECONDS, readProject } from './workshop.js';
 
 const EFFECT_NAME = 'wpebg';
+const PREVIEW_XML = `<node>
+    <interface name="${PREVIEW_BUS.interface}">
+        <method name="Start">
+            <arg type="s" direction="in" name="directory"/>
+        </method>
+        <method name="Stop"/>
+    </interface>
+</node>`;
 
 export default class WpeBgExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._actors = new Map();
         this._active = false;
+        this._preview = null;
+        this._previewTimeout = 0;
+        this._previewWatch = 0;
 
         const context = global.stage.context.get_backend().get_cogl_context();
         this._player = WpeBg.Player.new(context);
         this._errorId = this._player.connect('error', (_p, message) => {
             console.error(`wpebg: ${this._project?.title ?? '?'} — ${message}`);
+            if (this._clearPreview())
+                this._load();
         });
 
         this._settingsIds = [
-            this._settings.connect('changed::item', () => this._load()),
+            this._settings.connect('changed::item', () => {
+                this._clearPreview();
+                this._load();
+            }),
             this._settings.connect('changed::pause-fullscreen', () => this._updatePaused()),
         ];
 
@@ -48,10 +64,47 @@ export default class WpeBgExtension extends Extension {
         Background.BackgroundManager.prototype._createBackgroundActor =
             this._patchedCreateActor;
 
+        this._previewBus = Gio.DBusExportedObject.wrapJSObject(PREVIEW_XML, {
+            StartAsync: ([dir], invocation) => {
+                const project = GLib.path_is_absolute(dir) ? readProject(dir) : null;
+                if (!project?.video) {
+                    invocation.return_dbus_error(`${PREVIEW_BUS.interface}.InvalidWallpaper`,
+                        'The wallpaper has no local video');
+                    return;
+                }
+
+                this._clearPreview();
+                const owner = invocation.get_sender();
+                this._preview = { owner, project };
+                this._previewWatch = Gio.bus_watch_name_on_connection(invocation.get_connection(), owner,
+                    Gio.BusNameWatcherFlags.NONE, null, () => {
+                        if (this._preview?.owner === owner && this._clearPreview())
+                            this._load();
+                    });
+                this._previewTimeout = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, PREVIEW_SECONDS, () => {
+                    this._previewTimeout = 0;
+                    if (this._clearPreview())
+                        this._load();
+                    return GLib.SOURCE_REMOVE;
+                });
+                this._load();
+                invocation.return_value(null);
+            },
+            StopAsync: (_params, invocation) => {
+                if (this._preview?.owner === invocation.get_sender() && this._clearPreview())
+                    this._load();
+                invocation.return_value(null);
+            },
+        });
+        this._previewBus.export(Gio.DBus.session, PREVIEW_BUS.path);
         this._load();
     }
 
     disable() {
+        this._previewBus.unexport();
+        this._previewBus = null;
+        this._clearPreview();
+
         if (Background.BackgroundManager.prototype._createBackgroundActor ===
             this._patchedCreateActor) {
             Background.BackgroundManager.prototype._createBackgroundActor =
@@ -78,9 +131,24 @@ export default class WpeBgExtension extends Extension {
 
     // ---- the chosen item ---------------------------------------------------
 
+    _clearPreview() {
+        if (!this._preview)
+            return false;
+        this._preview = null;
+        if (this._previewTimeout) {
+            GLib.Source.remove(this._previewTimeout);
+            this._previewTimeout = 0;
+        }
+        if (this._previewWatch) {
+            Gio.bus_unwatch_name(this._previewWatch);
+            this._previewWatch = 0;
+        }
+        return true;
+    }
+
     _load() {
-        const dir = this._settings.get_string('item');
-        const project = dir ? readProject(dir) : null;
+        const dir = this._preview?.project.dir ?? this._settings.get_string('item');
+        const project = this._preview?.project ?? (dir ? readProject(dir) : null);
 
         if (dir && !project)
             console.error(`wpebg: ${dir} has no readable project.json`);
