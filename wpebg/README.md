@@ -15,16 +15,17 @@ process. Mutter can still cull the background behind windows.
 
 Open **Wallpaper Workshop** from the app launcher or from the extension
 preferences. The native Adwaita viewer shows public video wallpapers in a
-scrolling mosaic with search, sorting and filters supplied by Steam. Open
-a category in the filter sidebar, or search for a genre. Each tag's menu has
-**Include**, **Exclude**, and **Remove Filter** for an active tag. Filters
-update the results as you select them.
+scrolling mosaic with up to five columns, search, sorting and Steam tags. Open
+the filter sidebar to set a minimum star rating or browse the tag groups.
+Search within larger groups. Each tag's menu has **Include**, **Exclude**,
+and **Remove Filter** for an active tag. Filters update the results as you
+select them.
 Trending covers the past 30 days by default, with 7 days and 1 year
 available in the sort menu. The viewer remembers applied filters and sorting.
 Browsing requires an internet connection.
 
-Select a wallpaper to see its uncropped image and details. **Preview** plays
-the downloaded video, or opens the media provided by Steam for that listing.
+Select a wallpaper to see its uncropped image and details. **Preview** appears
+for downloaded videos and listings with animated or video previews on Steam.
 On x86-64,
 **Download** runs Valve's SteamCMD inside the viewer. Use the Steam account
 that owns Wallpaper Engine. The viewer shows password and Steam Guard

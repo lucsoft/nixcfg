@@ -1,5 +1,6 @@
 import Adw from 'gi://Adw?version=1';
 import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
@@ -24,6 +25,7 @@ const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' })
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
 Gio._promisify(Gio.OutputStream.prototype, 'write_all_async');
+Gio._promisify(GdkPixbuf.PixbufAnimation, 'new_from_stream_async', 'new_from_stream_finish');
 
 const WorkshopPreview = GObject.registerClass(class WorkshopPreview extends Gtk.Picture {
     vfunc_get_request_mode() {
@@ -151,36 +153,35 @@ class WorkshopWindow {
             hscrollbar_policy: Gtk.PolicyType.NEVER,
             child: new Gtk.Viewport({ child: results, vscroll_policy: Gtk.ScrollablePolicy.NATURAL }),
         });
-        this.stack.add_named(this.scroller, 'results');
+        const catalog = new Adw.BreakpointBin({
+            child: this.scroller, width_request: 180, height_request: 180,
+        });
+        this.stack.add_named(catalog, 'results');
 
         const schemaDir = Gio.File.new_for_uri(import.meta.url).get_parent().get_child('schemas');
         const source = Gio.SettingsSchemaSource.new_from_directory(
             schemaDir.get_path(), Gio.SettingsSchemaSource.get_default(), false);
         this.settings = new Gio.Settings({ settings_schema: source.lookup('de.lucsoft.wpebg', false) });
+        this.minRating = this.settings.get_uint('workshop-min-rating');
         const [include, exclude] = this.settings.get_value('workshop-tags').deep_unpack();
         this.setTags(include, exclude);
         const sortId = this.settings.get_string('workshop-sort');
         this.sort.selected = Math.max(0, SORTS.findIndex(({ id }) => id === sortId));
         this.session = new Soup.Session({ timeout: 15, user_agent: 'wpebg/0.1' });
         this.cards = new Map();
-        this.setColumns(3);
-        this.filterSplit.connect('notify::show-sidebar', () => {
-            if (!this.filterSplit.collapsed)
-                this.setColumns(this.filterSplit.show_sidebar ? 2 : 3);
-        });
-        for (const [condition, columns] of [['max-width: 760px', 2], ['max-width: 470px', 1]]) {
-            const breakpoint = new Adw.Breakpoint({ condition: Adw.BreakpointCondition.parse(condition) });
-            breakpoint.connect('apply', () => {
-                this.filterSplit.collapsed = true;
-                this.filterSplit.show_sidebar = false;
-                this.setColumns(columns);
+        this.setColumns(5);
+        for (const [width, columns] of [[1000, 4], [790, 3], [585, 2], [380, 1]]) {
+            const breakpoint = new Adw.Breakpoint({
+                condition: Adw.BreakpointCondition.parse(`max-width: ${width}px`),
             });
-            breakpoint.connect('unapply', () => {
-                this.filterSplit.collapsed = false;
-                this.setColumns(this.filterSplit.show_sidebar ? 2 : 3);
-            });
-            this.window.add_breakpoint(breakpoint);
+            breakpoint.connect('apply', () => this.setColumns(columns));
+            breakpoint.connect('unapply', () => this.setColumns(5));
+            catalog.add_breakpoint(breakpoint);
         }
+        const compact = new Adw.Breakpoint({ condition: Adw.BreakpointCondition.parse('max-width: 760px') });
+        compact.add_setter(this.filterSplit, 'collapsed', true);
+        compact.connect('apply', () => { this.filterSplit.show_sidebar = false; });
+        this.window.add_breakpoint(compact);
 
         const changed = this.settings.connect('changed::item', () => this.updateCards());
         this.window.connect('notify::is-active', () => {
@@ -234,14 +235,29 @@ class WorkshopWindow {
         const request = this.request;
         this.loading = true;
         this.pageFailed = false;
-        const url = browseUrl(this.search.text.trim(), SORTS[this.sort.selected], page, this.tags);
+        const term = this.search.text.trim();
+        const sort = SORTS[this.sort.selected];
+        const tags = this.tags;
+        const minRating = this.minRating;
         try {
-            const bytes = await this.get(url, request);
-            if (request.is_cancelled())
-                return;
-            const { items, more, groups } = browseResults(new TextDecoder().decode(bytes.get_data()));
-            if (!this.filterSplit.sidebar && groups.length)
-                this.buildFilters(groups);
+            let items;
+            let more;
+            // Ratings are supplied with each result. Skip empty filtered pages
+            // in small batches so sparse searches still have a continuation.
+            for (let attempt = 0; ; attempt++) {
+                const bytes = await this.get(browseUrl(term, sort, page, tags), request);
+                if (request.is_cancelled())
+                    return;
+                const result = browseResults(new TextDecoder().decode(bytes.get_data()));
+                if (!this.filterSplit.sidebar && result.groups.length)
+                    this.buildFilters(result.groups);
+                items = result.items.filter(item => (!minRating || item.star_rating >= minRating) &&
+                    (first || !this.cards.has(item.publishedfileid)));
+                more = result.more;
+                if (items.length || !more || attempt === 3)
+                    break;
+                page++;
+            }
             if (first) {
                 for (const { button } of this.cards.values())
                     button.get_parent().remove(button);
@@ -257,8 +273,8 @@ class WorkshopWindow {
             this.more = more;
             this.footer.visible = more;
             this.footer.sensitive = true;
-            this.footer.label = 'Load More';
-            if (this.cards.size)
+            this.footer.label = this.cards.size ? 'Load More' : 'Search More Results';
+            if (this.cards.size || more)
                 this.stack.visible_child_name = 'results';
             else
                 this.showStatus('No Wallpapers Found', 'Try a different search or change the filters.', false);
@@ -280,43 +296,45 @@ class WorkshopWindow {
     }
 
     buildFilters(groups) {
-        const available = groups.filter(group => group.name !== 'Type' && group.tags.some(tag => !tag.admin_only));
+        const available = groups.filter(group => group.name !== 'Type' && group.tags.some(tag => !tag.admin_only))
+            .sort((a, b) => Number(b.name === 'Genre') - Number(a.name === 'Genre'));
         if (!available.length)
             return;
 
-        const sidebar = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
+        const sidebar = new Adw.ToolbarView();
+        sidebar.top_bar_style = Adw.ToolbarStyle.RAISED;
         this.filterSplit.sidebar = sidebar;
 
-        const title = new Gtk.Label({ label: 'Workshop Filters', xalign: 0, hexpand: true });
-        title.add_css_class('heading');
         const reset = new Gtk.Button({ label: 'Reset' });
         reset.add_css_class('flat');
-        const header = new Gtk.Box({
-            margin_start: 14, margin_end: 10, margin_top: 8, spacing: 4,
+        const header = new Adw.HeaderBar({
+            show_start_title_buttons: false, show_end_title_buttons: false,
+            title_widget: new Adw.WindowTitle({ title: 'Filters' }),
         });
-        header.append(title);
-        header.append(reset);
-        sidebar.append(header);
+        header.pack_end(reset);
+        sidebar.add_top_bar(header);
 
-        const sections = new Adw.PreferencesGroup({ margin_start: 12, margin_end: 12, margin_bottom: 12 });
-        sidebar.append(new Gtk.ScrolledWindow({
-            hscrollbar_policy: Gtk.PolicyType.NEVER, child: sections, vexpand: true,
+        const sections = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL, spacing: 18,
+            margin_start: 12, margin_end: 12, margin_top: 12, margin_bottom: 16,
+        });
+        sidebar.set_content(new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER, child: sections,
         }));
+        const ratings = new Adw.PreferencesGroup({ title: 'Rating' });
+        const rating = new Adw.ComboRow({
+            title: 'Minimum stars', selected: this.minRating,
+            model: Gtk.StringList.new(['Any', '1 star', '2 stars', '3 stars', '4 stars', '5 stars']),
+        });
+        ratings.add(rating);
+        sections.append(ratings);
         const rules = [];
-        const groupsWithRules = [];
         const actions = new Gio.SimpleActionGroup();
         const choose = new Gio.SimpleAction({ name: 'choose', parameter_type: new GLib.VariantType('(is)') });
         actions.add_action(choose);
         sidebar.insert_action_group('tags', actions);
 
-        const createChips = () => {
-            const chips = new Gtk.FlowBox({
-                selection_mode: Gtk.SelectionMode.NONE, valign: Gtk.Align.START,
-                column_spacing: 6, row_spacing: 6, min_children_per_line: 1, max_children_per_line: 8,
-            });
-            chips.add_css_class('workshop-tags');
-            return chips;
-        };
+        const createChips = () => new Adw.WrapBox({ child_spacing: 6, line_spacing: 6 });
         const createChip = rule => {
             const chip = new Gtk.MenuButton({
                 child: new Gtk.Label({ label: rule.label, ellipsize: Pango.EllipsizeMode.END }),
@@ -340,7 +358,7 @@ class WorkshopWindow {
                 ? `Included: ${rule.label}`
                 : state === 'exclude' ? `Excluded: ${rule.label}` : rule.label;
             if (rule.searchable)
-                rule.button.get_parent().visible = state !== null;
+                rule.button.visible = state !== null;
             if (rule.menu.get_n_items() === 3 && !state)
                 rule.menu.remove(2);
             if (rule.menu.get_n_items() === 2 && state)
@@ -350,18 +368,15 @@ class WorkshopWindow {
         const refreshSuggestions = [];
         for (const group of available) {
             const groupRules = [];
-            const searchable = group.name === 'Genre';
-            const row = new Adw.ExpanderRow({ title: group.name, expanded: searchable });
-            sections.add(row);
-            groupsWithRules.push({ row, groupRules });
+            const tags = group.tags.filter(tag => !tag.admin_only);
+            const searchable = group.name === 'Genre' || tags.length > 10;
+            const section = new Adw.PreferencesGroup({ title: group.name });
+            sections.append(section);
             const chips = createChips();
-            const panel = new Gtk.Box({
-                orientation: Gtk.Orientation.VERTICAL, spacing: 8,
-                margin_start: 8, margin_end: 8, margin_top: 6, margin_bottom: 10,
-            });
-            row.add_row(new Gtk.ListBoxRow({ child: panel, activatable: false, selectable: false }));
+            const panel = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
+            section.add(panel);
             panel.append(chips);
-            for (const tag of group.tags.filter(tag => !tag.admin_only)) {
+            for (const tag of tags) {
                 const index = rules.length;
                 const menu = new Gio.Menu();
                 menu.append_item(menuItem('Include', 'include', index));
@@ -375,7 +390,9 @@ class WorkshopWindow {
             }
 
             if (searchable) {
-                const search = new Gtk.SearchEntry({ placeholder_text: 'Add a genre' });
+                const search = new Gtk.SearchEntry({
+                    placeholder_text: group.name === 'Genre' ? 'Add a genre' : `Search ${group.name.toLocaleLowerCase()}`,
+                });
                 panel.prepend(search);
                 const suggestions = createChips();
                 panel.append(suggestions);
@@ -389,7 +406,7 @@ class WorkshopWindow {
                     let shown = 0;
                     for (const { rule, button } of choices) {
                         const matches = !rule.state && rule.label.toLocaleLowerCase().includes(query);
-                        button.get_parent().visible = matches && shown++ < 8;
+                        button.visible = matches && shown++ < 8;
                     }
                     chips.visible = groupRules.some(rule => rule.state !== null);
                 };
@@ -397,15 +414,11 @@ class WorkshopWindow {
                 search.connect('search-changed', refresh);
                 search.connect('activate', () => {
                     refresh();
-                    choices.find(({ button }) => button.get_parent().visible)?.button.popup();
+                    choices.find(({ button }) => button.visible)?.button.popup();
                 });
             }
         }
-        const updateGroups = () => {
-            for (const { row, groupRules } of groupsWithRules) {
-                const count = groupRules.filter(rule => rule.state).length;
-                row.subtitle = count ? `${count} selected` : '';
-            }
+        const updateSuggestions = () => {
             for (const refresh of refreshSuggestions)
                 refresh();
         };
@@ -414,16 +427,16 @@ class WorkshopWindow {
                 this.tags.exclude.includes(rule.tag) ? 'exclude' : null;
             setState(rule, state);
         }
-        updateGroups();
+        updateSuggestions();
         this.filterMenu.sensitive = true;
-        reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length);
+        reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length || this.minRating);
 
         const saveFilters = () => {
             const include = rules.filter(({ state }) => state === 'include').map(({ tag }) => tag);
             const exclude = rules.filter(({ state }) => state === 'exclude').map(({ tag }) => tag);
             this.settings.set_value('workshop-tags', new GLib.Variant('(asas)', [include, exclude]));
             this.setTags(include, exclude);
-            reset.sensitive = Boolean(include.length || exclude.length);
+            reset.sensitive = Boolean(include.length || exclude.length || this.minRating);
             this.clearFilterReload();
             this.filterReload = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 220, () => {
                 this.filterReload = 0;
@@ -441,14 +454,22 @@ class WorkshopWindow {
                 }
             }
             setState(rule, value === 'any' ? null : value);
-            updateGroups();
+            updateSuggestions();
+            saveFilters();
+        });
+        rating.connect('notify::selected', () => {
+            this.minRating = rating.selected;
+            this.settings.set_uint('workshop-min-rating', this.minRating);
             saveFilters();
         });
         reset.connect('clicked', () => {
             for (const rule of rules)
                 setState(rule, null);
-            updateGroups();
-            saveFilters();
+            updateSuggestions();
+            if (rating.selected)
+                rating.selected = 0;
+            else
+                saveFilters();
         });
     }
 
@@ -461,11 +482,13 @@ class WorkshopWindow {
 
     setTags(include, exclude) {
         this.tags = { include, exclude };
-        const count = include.length + exclude.length;
+        const count = include.length + exclude.length + Number(this.minRating > 0);
         this.filterMenu.label = count ? `Filters (${count})` : 'Filters';
     }
 
     setColumns(count) {
+        if (this.columns?.length === count)
+            return;
         for (const { button } of this.cards.values())
             button.get_parent().remove(button);
         while (this.mosaic.get_first_child())
@@ -570,6 +593,11 @@ class WorkshopWindow {
                 title: 'Download Size', subtitle: GLib.format_size(Number(item.file_size)),
             }));
         }
+        if (Number.isInteger(item.star_rating) && item.star_rating > 0) {
+            metadata.add(new Adw.ActionRow({
+                title: 'Steam Rating', subtitle: `${item.star_rating} of 5 stars`,
+            }));
+        }
         if (Number.isInteger(item.subscriptions)) {
             metadata.add(new Adw.ActionRow({
                 title: 'Subscriptions', subtitle: item.subscriptions.toLocaleString(),
@@ -580,8 +608,15 @@ class WorkshopWindow {
         const actions = new Gtk.Box({
             spacing: 8, margin_top: 8, margin_bottom: 12, margin_start: 20, margin_end: 20,
         });
-        const previewButton = new Gtk.Button({ label: 'Preview' });
-        previewButton.connect('clicked', () => this.preview(item, image.paintable));
+        let remoteMedia = null;
+        const request = new Gio.Cancellable();
+        const previewButton = new Gtk.Button({ label: 'Preview', visible: false });
+        previewButton.connect('clicked', () => {
+            const video = this.installed.get(id)?.video;
+            const source = video ? Gio.File.new_for_path(video) : remoteMedia;
+            if (source)
+                this.preview(item, image.paintable, source);
+        });
         actions.append(previewButton);
         const steam = new Gtk.Button({ label: 'Steam Workshop' });
         steam.connect('clicked', () => this.openInSteam(id));
@@ -598,6 +633,7 @@ class WorkshopWindow {
         const update = () => {
             const project = this.installed.get(id);
             const active = project?.dir === this.settings.get_string('item');
+            previewButton.visible = Boolean(project?.video || remoteMedia);
             download.visible = Boolean(STEAMCMD) && !project;
             apply.visible = Boolean(project);
             apply.sensitive = !active;
@@ -610,15 +646,51 @@ class WorkshopWindow {
                 update();
         });
         this.detailUpdate = update;
-        dialog.connect('closed', () => { this.detailUpdate = null; });
+        dialog.connect('closed', () => {
+            request.cancel();
+            this.detailUpdate = null;
+        });
         update();
         const preview = previewUrl(item.preview_url, 960);
         if (preview)
-            this.loadPreview(image, preview, this.request);
+            this.loadPreview(image, preview, request);
+        if (!this.installed.get(id)?.video) {
+            this.findPreviewMedia(item, request).then(media => {
+                if (!request.is_cancelled()) {
+                    remoteMedia = media;
+                    update();
+                }
+            });
+        }
         dialog.present(this.window);
     }
 
-    async preview(item, paintable) {
+    async findPreviewMedia(item, request) {
+        const url = previewUrl(item.preview_url, 0);
+        if (!url)
+            return null;
+        try {
+            const message = Soup.Message.new('HEAD', url);
+            await this.session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, request);
+            if (message.status_code !== Soup.Status.OK || request.is_cancelled())
+                return null;
+            const [type] = message.response_headers.get_content_type();
+            if (type?.startsWith('video/'))
+                return Gio.File.new_for_uri(url);
+            if (type === 'image/gif') {
+                const bytes = await this.get(url, request);
+                const stream = Gio.MemoryInputStream.new_from_bytes(bytes);
+                const animation = await GdkPixbuf.PixbufAnimation.new_from_stream_async(stream, request);
+                if (!animation.is_static_image())
+                    return Gio.File.new_for_uri(url);
+            }
+        } catch {
+            // A missing or unreadable Steam preview does not affect the details.
+        }
+        return null;
+    }
+
+    preview(item, paintable, file) {
         const dialog = new Adw.Dialog({ title: item.title, content_width: 760, content_height: 510 });
         const toolbar = new Adw.ToolbarView();
         toolbar.add_top_bar(new Adw.HeaderBar());
@@ -643,46 +715,18 @@ class WorkshopWindow {
         });
         dialog.present(this.window);
 
-        const play = file => {
-            const stream = Gtk.MediaFile.new_for_file(file);
-            stream.muted = true;
-            stream.connect('notify::error', () => {
-                if (stream.error && !request.is_cancelled()) {
-                    stack.visible_child_name = 'artwork';
-                    status.label = 'This preview could not be played.';
-                    status.visible = true;
-                }
-            });
-            video.media_stream = stream;
-            stack.visible_child_name = 'video';
-            status.visible = false;
-        };
-
-        const project = this.installed.get(item.publishedfileid);
-        if (project?.video) {
-            play(Gio.File.new_for_path(project.video));
-            return;
-        }
-
-        const url = previewUrl(item.preview_url, 0);
-        status.label = 'Checking the Steam preview';
-        if (url) {
-            try {
-                const message = Soup.Message.new('HEAD', url);
-                await this.session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, request);
-                if (request.is_cancelled())
-                    return;
-                const type = message.response_headers.get_content_type()[0];
-                if (message.status_code === Soup.Status.OK && (type === 'image/gif' || type?.startsWith('video/'))) {
-                    play(Gio.File.new_for_uri(url));
-                    return;
-                }
-            } catch {
-                if (request.is_cancelled())
-                    return;
+        const stream = Gtk.MediaFile.new_for_file(file);
+        stream.muted = true;
+        stream.connect('notify::error', () => {
+            if (stream.error && !request.is_cancelled()) {
+                stack.visible_child_name = 'artwork';
+                status.label = 'This preview could not be played.';
+                status.visible = true;
             }
-        }
-        status.label = 'Steam provides a still image. Download the wallpaper to preview the video.';
+        });
+        status.visible = false;
+        stack.visible_child_name = 'video';
+        video.media_stream = stream;
     }
 
     download(item) {
@@ -946,7 +990,6 @@ app.connect('startup', () => {
         button.workshop-card:active {
             background: color-mix(in srgb, var(--card-bg-color), var(--accent-bg-color) 24%);
         }
-        .workshop-tags > flowboxchild { padding: 0; }
         menubutton.workshop-tag > button {
             min-height: 25px;
             padding: 1px 9px;

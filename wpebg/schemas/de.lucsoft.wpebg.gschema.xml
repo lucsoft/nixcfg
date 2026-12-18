@@ -30,6 +30,12 @@
       <summary>Workshop sort mode and trending period</summary>
     </key>
 
+    <key name="workshop-min-rating" type="u">
+      <range min="0" max="5"/>
+      <default>0</default>
+      <summary>Minimum Workshop star rating, or zero for any rating</summary>
+    </key>
+
     <key name="workshop-steam-account" type="s">
       <default>''</default>
       <summary>Steam account name last used for a Workshop download</summary>
