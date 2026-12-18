@@ -25,6 +25,8 @@ const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
 const STEAM_ACCOUNT = /^[A-Za-z0-9_]{3,64}$/;
 const APPROVED_TAG = 'Approved';
 const RESOLUTION_MINIMUMS = [0, 720, 768, 1080, 1440, 2160];
+const RESULTS_PER_BATCH = 12;
+const PAGES_PER_BATCH = 8;
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
@@ -251,6 +253,9 @@ class WorkshopWindow {
 
     async load(page) {
         const first = page === 1;
+        if (!first && (this.loading || this.filterReload || !this.more))
+            return;
+
         if (first) {
             this.clearFilterReload();
             this.request?.cancel();
@@ -271,24 +276,40 @@ class WorkshopWindow {
         const minRating = this.minRating;
         const minResolution = this.minResolution;
         try {
-            let items;
-            let more;
-            // Ratings and resolutions are supplied with each result. Skip empty filtered pages
-            // in small batches so sparse searches still have a continuation.
-            for (let attempt = 0; ; attempt++) {
-                const bytes = await this.get(browseUrl(term, sort, page, tags), request);
+            const items = new Map();
+            let lastPage = page - 1;
+            let more = this.more;
+            // Steam paginates before wpebg applies the local filters.
+            for (let attempt = 0; attempt < PAGES_PER_BATCH; attempt++, page++) {
+                let result;
+                try {
+                    const bytes = await this.get(browseUrl(term, sort, page, tags), request);
+                    result = browseResults(new TextDecoder().decode(bytes.get_data()));
+                } catch (error) {
+                    if (request.is_cancelled())
+                        return;
+                    console.warn(error.message);
+                    this.pageFailed = true;
+                    break;
+                }
                 if (request.is_cancelled())
                     return;
-                const result = browseResults(new TextDecoder().decode(bytes.get_data()));
                 if (!this.filterSplit.sidebar && result.groups.length)
                     this.buildFilters(result.groups);
-                items = result.items.filter(item => (!minRating || item.star_rating >= minRating) &&
-                    (!minResolution || item.tags?.some(tag => resolutionShortEdge(tag.tag) >= minResolution)) &&
-                    (first || !this.cards.has(item.publishedfileid)));
+                for (const item of result.items) {
+                    if ((!minRating || item.star_rating >= minRating) &&
+                        (!minResolution || item.tags?.some(tag => resolutionShortEdge(tag.tag) >= minResolution)) &&
+                        (first || !this.cards.has(item.publishedfileid)))
+                        items.set(item.publishedfileid, item);
+                }
+                lastPage = page;
                 more = result.more;
-                if (items.length || !more || attempt === 3)
+                if (items.size >= RESULTS_PER_BATCH || !more)
                     break;
-                page++;
+            }
+            if (first && this.pageFailed && lastPage === 0) {
+                this.showStatus('Could Not Load the Workshop', 'Check your connection and try again.', true);
+                return;
             }
             if (first) {
                 for (const { button } of this.cards.values())
@@ -297,30 +318,18 @@ class WorkshopWindow {
                 this.scroller.vadjustment.value = 0;
             }
             this.refreshInstalled();
-            for (const item of items) {
-                if (!this.cards.has(item.publishedfileid))
-                    this.addCard(item, request);
-            }
-            this.page = page;
+            for (const item of items.values())
+                this.addCard(item, request);
+            this.page = lastPage;
             this.more = more;
             this.footer.visible = more;
             this.footer.sensitive = true;
-            this.footer.label = this.cards.size ? 'Load More' : 'Search More Results';
+            this.footer.label = this.pageFailed ? 'Retry Loading More' :
+                this.cards.size ? 'Load More' : 'Search More Results';
             if (this.cards.size || more)
                 this.stack.visible_child_name = 'results';
             else
                 this.showStatus('No Wallpapers Found', 'Try a different search or change the filters.', false);
-        } catch (error) {
-            if (request.is_cancelled())
-                return;
-            console.warn(error.message);
-            if (first) {
-                this.showStatus('Could Not Load the Workshop', 'Check your connection and try again.', true);
-            } else {
-                this.pageFailed = true;
-                this.footer.label = 'Retry Loading More';
-                this.footer.sensitive = true;
-            }
         } finally {
             if (!request.is_cancelled())
                 this.loading = false;
