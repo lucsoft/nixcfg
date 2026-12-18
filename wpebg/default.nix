@@ -13,6 +13,8 @@
 , wrapGAppsHook4
 , makeWrapper
 , steamcmd
+, passt
+, writeShellScript
 , vte-gtk4
 , gst_all_1
 }:
@@ -23,7 +25,14 @@ let
   # The player and the effect, in C, reached from extension.js as
   # `gi://WpeBg`. Passthru so home.nix can put it on GI_TYPELIB_PATH.
   girLib = callPackage ./lib { };
-  downloadClient = steamcmd.override { steamRoot = "$WPEBG_STEAMCMD_ROOT"; };
+  steamcmdRooted = steamcmd.override { steamRoot = "$WPEBG_STEAMCMD_ROOT"; };
+  # Steam drops a second session of the same account from the same local
+  # address ("Session Replaced"), which logged the desktop client off. A
+  # namespace with its own address makes SteamCMD a different machine.
+  downloadClient = writeShellScript "wpebg-steamcmd" ''
+    exec ${lib.getExe' passt "pasta"} --quiet --config-net -4 \
+      -a 10.213.0.2 -n 24 -g 10.213.0.1 -- ${lib.getExe steamcmdRooted} "$@"
+  '';
   previewPlugins = with gst_all_1; [
     gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
   ];
@@ -60,7 +69,7 @@ stdenvNoCC.mkDerivation {
     makeWrapper ${lib.getExe gjs} "$out/bin/wpebg-workshop" \
       "''${gappsWrapperArgs[@]}" \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
-      ${lib.optionalString stdenvNoCC.hostPlatform.isx86_64 "--set WPEBG_STEAMCMD ${lib.getExe downloadClient}"} \
+      ${lib.optionalString stdenvNoCC.hostPlatform.isx86_64 "--set WPEBG_STEAMCMD ${downloadClient}"} \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/workshop-store.js"
     substituteInPlace "$out/share/applications/de.lucsoft.wpebg.Workshop.desktop" \
       --replace-fail "Exec=wpebg-workshop" "Exec=$out/bin/wpebg-workshop"
