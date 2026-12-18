@@ -66,7 +66,12 @@ let
   runPatches =
     lib.optional writeWatchOutsideLock ./wine-virtual-writewatch.patch
     ++ lib.optional fastQpc ./wine-tsc-qpc.patch
-    ++ lib.optional secReserveViews ./wine-sec-reserve-views.patch;
+    ++ lib.optional secReserveViews ./wine-sec-reserve-views.patch
+    # ntdll's half of the placed host imports: the kernel's write watch sees no write to the
+    # driver's pages win32u places over a write-watched view, so ntdll watches them with page
+    # protections (ntdll_placed_write_watch, which win32u calls). Applies on top of
+    # ./wine-virtual-writewatch.patch; without it win32u's placed imports stay unwatched.
+    ++ lib.optional (placedHostImport && writeWatchOutsideLock) ./wine-virtual-placed-writewatch.patch;
   win32u = wine.overrideAttrs (old: {
     pname = "wine-win32u-victory";
     patches = (old.patches or [ ]) ++ [ ./wine-vulkan-placed-host-import.patch ]

@@ -1,0 +1,31 @@
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index b93fde23..1a648cb7 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -843,6 +843,26 @@ impl PreludeUpload {
+     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
+     pub(crate) fn finish_refresh(&self) -> Option<bool> {
+         use std::sync::atomic::Ordering::Relaxed;
++        // The host GPU wrote the texture by a copy after this upload was
++        // recorded (else `upload_from` had not recorded it): its contents are
++        // on the host now, and title memory never got them. A list recorded
++        // before the copy's but submitted after it (written-down lists are
++        // translated by threads of ours, in another order than the title
++        // submits them) would put the title memory's old bytes over them: a
++        // character's baked skin went back to what lay there before the bake
++        // (edsuuu's VICTORY_BAKE_KEEP found these uploads; this leaves them
++        // out instead of painting the result back later).
++        if host_wrote(self.resource) {
++            static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++            let n = LEFT.fetch_add(1, Relaxed) + 1;
++            if n <= 8 || n.is_power_of_two() {
++                tracing::info!(
++                    times = n,
++                    "an upload recorded before the host wrote the texture is left out at submission"
++                );
++            }
++            return None;
++        }
+         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::add(crate::copystat::C::TexSkipped, 1);

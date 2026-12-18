@@ -1,0 +1,4244 @@
+diff --git a/crates/victory-gpu/src/device.rs b/crates/victory-gpu/src/device.rs
+index 569bafda..8e4bae32 100644
+--- a/crates/victory-gpu/src/device.rs
++++ b/crates/victory-gpu/src/device.rs
+@@ -16,6 +16,8 @@ use crate::{
+     descriptor, dxgi, fence, frame, list, pipeline, query, queue, resource, root, signature,
+ };
+ 
++mod deserialize;
++
+ /// What D3D returns when none of the requested feature levels is supported.
+ const UNSUPPORTED: HRESULT = 0x887A_0004_u32 as i32;
+ 
+@@ -346,15 +348,15 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
+     }
+ }
+ 
+-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
+-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
+-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
+-/// object `out` names and draws with it; on failure it goes without that
+-/// pipeline, silently. What the descriptions hold is not known: the calls
+-/// fail as they always did, with `out` null, and the first ones log the
+-/// description's words and what its first word points at, so that the two
+-/// methods can be written.
+-/// shortcut: not implemented. Answering `S_OK` here without making the
++/// Device methods 0x1c8 and 0x218 (`SLOT`, `DeserializeGraphicsPipelineStateX`
++/// and `DeserializeComputePipelineStateX`) while `VICTORY_PSO_DESERIALIZE` is
++/// off ([`deserialize`]). The title calls both (title+0x2477578 and
++/// title+0x24800d5) as `(this, description, interface id, out)`, asks for
++/// `ID3D12PipelineState`, and on success keeps the object `out` names and
++/// draws with it; on failure it skips that pipeline of its list, silently.
++/// The calls fail with `out` null, and the first ones log the description's
++/// words and what its first word points at.
++/// shortcut: not implemented here. Answering `S_OK` without making the
+ /// pipeline would hand the title whatever its stack held as an object.
+ extern "system" fn unknown_pipeline<const SLOT: usize>(
+     _: This,
+@@ -395,6 +397,26 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
+             first_points_at = format_args!("{first:x?}"),
+             "a pipeline creation method that is not implemented: the title goes without this pipeline"
+         );
++        // Diagnostic: `VICTORY_PSO_DUMP=<dir>` writes the description and every block it names
++        // as (title address, byte count), to learn what the method is given.
++        #[cfg(windows)]
++        if let (Some(dir), Some(w)) = (std::env::var_os("VICTORY_PSO_DUMP"), description.as_ref()) {
++            let dir = std::path::Path::new(&dir);
++            let _ = std::fs::create_dir_all(dir);
++            let stem = format!("{SLOT:x}-{calls:05}");
++            let mut text = format!("{w:x?}\n");
++            for k in 1..w.len() - 1 {
++                let (at, len) = (w[k], w[k + 1]);
++                if (0x1_0000_0000..0x100_0000_0000).contains(&at) && (1..=0x10_0000).contains(&len) {
++                    let mut bytes = vec![0u8; len as usize];
++                    let got = crate::host::read_there(at as *const u8, &mut bytes);
++                    let head: String = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
++                    text.push_str(&format!("word {k}: {at:#x} {len:#x} read {got} head {head}\n"));
++                    let _ = std::fs::write(dir.join(format!("{stem}-w{k}-{at:x}.bin")), &bytes);
++                }
++            }
++            let _ = std::fs::write(dir.join(format!("{stem}.txt")), text);
++        }
+     }
+     E_NOTIMPL
+ }
+@@ -449,10 +471,10 @@ static FUNCTIONS: Table<160> = {
+     f[39] = query::create as *const (); // 0x138
+     f[41] = signature::create as *const (); // 0x148
+     f[48] = queue::create_x as *const (); // 0x180
+-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
++    f[57] = deserialize::create_graphics as *const (); // 0x1c8
+     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
+     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
++    f[67] = deserialize::create_compute as *const (); // 0x218
+     f[69] = object::ignore as *const (); // 0x228 debug error filter
+     f[70] = descriptor::create_placed_srv as *const (); // 0x230
+     f[71] = descriptor::create_placed_uav as *const (); // 0x238
+diff --git a/crates/victory-gpu/src/device/deserialize.rs b/crates/victory-gpu/src/device/deserialize.rs
+new file mode 100644
+index 00000000..364987ca
+--- /dev/null
++++ b/crates/victory-gpu/src/device/deserialize.rs
+@@ -0,0 +1,616 @@
++//! Device methods 0x1c8 and 0x218: pipelines the title has ready, made by
++//! the console's compiler ahead of time and stored with their state, that
++//! it hands over at boot to be deserialized (graphics, then compute). Each
++//! description is a block of 64-bit words: the root signature, the pipeline's
++//! register packet and its metadata as (address, bytes) pairs, then per
++//! stage the code and the code's metadata, likewise. Graphics stages come in
++//! the order pixel, vertex, geometry, export, hull, local, then one more;
++//! compute has its one stage.
++//!
++//! The title calls both in a loop over its list of ready pipelines (title+
++//! 0x2477578 and title+0x24800d5): on failure it skips that entry and goes
++//! on with the next, so the pipeline is not there when a draw asks for it
++//! (read off its code; what it does then is not, see the report).
++//!
++//! `VICTORY_PSO_DESERIALIZE` turns them on (off by default: the two methods
++//! answer `E_NOTIMPL`, as they always did, [`super::unknown_pipeline`]):
++//! `1` both, `graphics` or `compute` one of them. With `=check` added
++//! (`VICTORY_PSO_DESERIALIZE_CHECK=1`) a pipeline whose programs do not
++//! translate is refused at once, so the title does without it as before,
++//! at the cost of translating every one of them at boot.
++#![allow(clippy::not_unsafe_ptr_arg_deref)]
++
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use crate::object::{E_NOTIMPL, HRESULT, Iid, This};
++use crate::pipeline;
++
++/// The words of a description that are read: root signature, packet,
++/// metadata, then four words for each of the seven graphics stages.
++const WORDS: usize = 5 + 4 * 7;
++/// Word of the first stage: the pixel program's code (graphics) or the
++/// compute program's (compute).
++const STAGES: usize = 5;
++/// Where the vertex and the geometry program's words start.
++const VERTEX: usize = STAGES + 4;
++const GEOMETRY: usize = STAGES + 8;
++/// The most bytes a block of such a description may have, to be one: the
++/// register image and the formats and input layout (0x200 and 0xbc seen),
++/// a program's code (0x4a40 seen in graphics, 0x1f9c0 in compute) and its
++/// metadata (0x5b0 and 0x1798 seen).
++const STATE_CAP: u64 = 0x1000;
++const CODE_CAP: u64 = 0x10_0000;
++const META_CAP: u64 = 0x1_0000;
++/// The bytes a program's code starts with that hold its hash: two `v_nop`s
++/// of three dwords (`victory_shader::native::linked_program`).
++const HASH_BYTES: usize = 24;
++
++/// Calls, pipelines handed out and descriptions refused, per method
++/// (graphics, compute), for [`note`].
++static COUNTS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
++
++/// Which of the two methods `VICTORY_PSO_DESERIALIZE` turns on: graphics,
++/// compute. Both always in the tests here.
++fn on() -> [bool; 2] {
++    #[cfg(test)]
++    return [true; 2];
++    #[cfg(not(test))]
++    {
++        static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| {
++            let v = std::env::var("VICTORY_PSO_DESERIALIZE").unwrap_or_default();
++            let on = [matches!(v.as_str(), "1" | "graphics"), matches!(v.as_str(), "1" | "compute")];
++            if on != [false; 2] {
++                tracing::info!(
++                    graphics = on[0],
++                    compute = on[1],
++                    check = check(),
++                    "pipelines the title has ready are deserialized (VICTORY_PSO_DESERIALIZE)"
++                );
++            }
++            on
++        })
++    }
++}
++
++/// Whether a pipeline is only handed out once its programs translate
++/// (`VICTORY_PSO_DESERIALIZE_CHECK=1`; off by default: they are translated on
++/// first use, as any other).
++fn check() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_PSO_DESERIALIZE_CHECK").is_some_and(|v| v == "1"))
++}
++
++/// Counts a call of method `m` (0 graphics, 1 compute) and its outcome,
++/// and logs the counts at the 1st, 2nd, 4th ... call and every 1024th (the
++/// title makes some 20,000 calls in a second of its boot).
++fn note(m: usize, taken: bool) {
++    let calls = COUNTS[m][0].fetch_add(1, Ordering::Relaxed) + 1;
++    COUNTS[m][if taken { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
++    if calls.is_power_of_two() || calls.is_multiple_of(1024) {
++        tracing::info!(
++            method = if m == 0 { "graphics (0x1c8)" } else { "compute (0x218)" },
++            calls,
++            handed_out = COUNTS[m][1].load(Ordering::Relaxed),
++            refused = COUNTS[m][2].load(Ordering::Relaxed),
++            "pipelines the title has ready, deserialized (VICTORY_PSO_DESERIALIZE)"
++        );
++    }
++}
++
++/// Logs why a description was refused, once per reason (and at most 64).
++fn refused(method: &str, why: String) {
++    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
++    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++    // (A reason may name a place in a program: not without end.)
++    if seen.len() < 64 && !seen.contains(&why) {
++        tracing::warn!("device method {method}: no pipeline of {why} (logged once)");
++        seen.push(why);
++    }
++}
++
++/// Reads title memory at `at` into `to`; false if not all of it is there.
++/// Through the kernel: none of a description's addresses is known to be
++/// mapped.
++fn read_title(at: u64, to: &mut [u8]) -> bool {
++    #[cfg(windows)]
++    return crate::host::read_into(at as usize as *const u8, to);
++    // Off Windows no title runs: tests come here, with blocks of their own.
++    #[cfg(not(windows))]
++    {
++        // SAFETY: as said, `to.len()` bytes the caller owns.
++        unsafe { std::ptr::copy_nonoverlapping(at as usize as *const u8, to.as_mut_ptr(), to.len()) };
++        true
++    }
++}
++
++/// The block of `len` bytes at `at` that a description names.
++fn block(what: &str, at: u64, len: u64, cap: u64) -> Result<Vec<u8>, String> {
++    if at == 0 || len == 0 || len > cap {
++        return Err(format!("{what} of an implausible size"));
++    }
++    let mut bytes = vec![0; len as usize];
++    if !read_title(at, &mut bytes) {
++        return Err(format!("{what} that is not readable"));
++    }
++    Ok(bytes)
++}
++
++/// The words of the description at `desc`.
++fn words(desc: *const u8) -> Result<[u64; WORDS], String> {
++    let mut bytes = [0u8; 8 * WORDS];
++    if desc.is_null() || !read_title(desc as u64, &mut bytes) {
++        return Err("a description that is not readable".into());
++    }
++    let mut w = [0u64; WORDS];
++    for (w, c) in w.iter_mut().zip(bytes.as_chunks::<8>().0) {
++        *w = u64::from_le_bytes(*c);
++    }
++    Ok(w)
++}
++
++/// Whether the stage whose words start at `at` is absent: all four 0.
++fn absent(w: &[u64], at: usize) -> bool {
++    w[at..at + 4].iter().all(|&x| x == 0)
++}
++
++/// Device method 0x1c8 (`DeserializeGraphicsPipelineStateX`): a graphics
++/// pipeline of linked programs, the code as the hardware runs it with the
++/// registers of its state, as `(this, description, interface id, out)`.
++///
++/// ```text
++/// 0       the root signature; only told apart by here
++/// 1, 2    the register image: address, bytes (`victory_shader::GraphicsRegs`)
++/// 3, 4    formats and input layout (`victory_shader::InputLayout`)
++/// 5, 6    the pixel program's code, 7, 8 its metadata; all 0 without one
++/// 9-12    the vertex program's, likewise
++/// 13-32   the other geometry stages', 0 in what is taken
++/// ```
++///
++/// The programs become containers of ours and the registers a graphics
++/// state, and from there it is a pipeline like one from a stream
++/// (`pipeline::create_linked`): translated and made on its first draw.
++/// The title passes one set of programs in many descriptions; what tells
++/// descriptions apart ([`linked_pipeline`]) is all that is read of one seen
++/// before.
++///
++/// A description that is not all of this is refused as the method always
++/// was: `E_NOTIMPL` with `out` null, the reason logged once.
++/// shortcut: one with a geometry program (the console's primitive shader,
++/// in place of a vertex program) is refused: the register image has other
++/// registers first, and no such program is translated.
++pub(super) extern "system" fn create_graphics(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
++    if !on()[0] {
++        return super::unknown_pipeline::<0x1c8>(this, desc, iid, out);
++    }
++    let hr = match linked_pipeline(desc, iid, out) {
++        Ok(hr) => hr,
++        Err(why) => {
++            if let Some(why) = why {
++                refused("0x1c8", why);
++            }
++            null_out(out)
++        }
++    };
++    note(0, hr >= 0);
++    hr
++}
++
++/// `E_NOTIMPL`, with `out` null.
++fn null_out(out: *mut This) -> HRESULT {
++    if !out.is_null() {
++        // SAFETY: the title's out pointer (a local of its own).
++        unsafe { *out = std::ptr::null() };
++    }
++    E_NOTIMPL
++}
++
++/// The pipeline of the description at `desc`: `Ok` with what the title
++/// gets, `Err` for a description that is refused, with the reason unless it
++/// was refused before (`out` is not written then).
++///
++/// A description is told from the others by its first word, the sizes of
++/// its blocks, the bytes of its register image and of its formats and input
++/// layout, and the hash each program's code starts with: read on every call
++/// (some 900 bytes), and looked up before anything else is read.
++fn linked_pipeline(desc: *const u8, iid: *const Iid, out: *mut This) -> Result<HRESULT, Option<String>> {
++    let w = words(desc)?;
++    if !w[GEOMETRY..].iter().all(|&x| x == 0) {
++        return Err(Some(if absent(&w, VERTEX) {
++            "a geometry program in place of a vertex program".into()
++        } else {
++            "another geometry stage's program".into()
++        }));
++    }
++    if w[VERTEX] == 0 {
++        return Err(Some("no vertex program".into()));
++    }
++    let pixel = w[STAGES] != 0;
++    if !pixel && !absent(&w, STAGES) {
++        return Err(Some("part of a pixel program".into()));
++    }
++    let image = block("a register image", w[1], w[2], STATE_CAP)?;
++    let layout = block("formats and input layout", w[3], w[4], STATE_CAP)?;
++    let mut hashes = [[0u8; HASH_BYTES]; 2];
++    for (hash, at) in hashes.iter_mut().zip([VERTEX, STAGES]) {
++        if at == STAGES && !pixel {
++            continue;
++        }
++        if w[at + 1] < HASH_BYTES as u64 || !read_title(w[at], hash) {
++            return Err(Some("program code that is not readable".into()));
++        }
++    }
++    let mut key = blake3::Hasher::new();
++    // (The sizes first: they say where each of the blocks after them ends.)
++    for k in [0, 2, 4, 6, 8, 10, 12] {
++        key.update(&w[k].to_le_bytes());
++    }
++    key.update(&image).update(&layout).update(hashes.as_flattened());
++    let key = *key.finalize().as_bytes();
++    if let Some(hr) = pipeline::deserialized_again(&key, iid, out) {
++        return if hr == E_NOTIMPL { Err(None) } else { Ok(hr) };
++    }
++    linked_new(key, &w, &image, &layout, iid, out).map_err(|why| {
++        pipeline::refuse_deserialized(key);
++        Some(why)
++    })
++}
++
++/// A pipeline of a description of device method 0x1c8 not seen before: of
++/// its words `w`, register image and formats and input layout. `Err` names
++/// what of it is not what the parsers know, or has no equal on the host.
++/// shortcut: the vertex program is taken to run in waves of 32 lanes (its
++/// VGPR count only fits granules of 8); where the registers say is not
++/// known. The pixel program's size is `SPI_PS_IN_CONTROL`'s.
++fn linked_new(
++    key: [u8; 32],
++    w: &[u64],
++    image: &[u8],
++    layout: &[u8],
++    iid: *const Iid,
++    out: *mut This,
++) -> Result<HRESULT, String> {
++    use victory_shader::native::linked_container;
++    use victory_shader::{GraphicsRegs, HwStage, InputLayout};
++    let regs = GraphicsRegs::parse(image).map_err(|e| format!("a register image: {e}"))?;
++    let layout = InputLayout::parse(layout).map_err(|e| format!("formats and input layout: {e}"))?;
++    let code = |at: usize| block("program code", w[at], w[at + 1], CODE_CAP);
++    let meta = |at: usize| block("program metadata", w[at + 2], w[at + 3], META_CAP);
++    let io = regs.vertex_io(&layout);
++    let vertex = linked_container(HwStage::Vs, &code(VERTEX)?, &meta(VERTEX)?, regs.vs_rsrc1, false, &io)
++        .map_err(|e| format!("a vertex program: {e}"))?;
++    let pixel = if w[STAGES] != 0 {
++        let (rsrc1, wave64, io) = (regs.ps_rsrc1, regs.ps_wave64(), regs.pixel_io());
++        let pixel = linked_container(HwStage::Ps, &code(STAGES)?, &meta(STAGES)?, rsrc1, wave64, &io)
++            .map_err(|e| format!("a pixel program: {e}"))?;
++        Some(pixel)
++    } else {
++        None
++    };
++    if check() {
++        pipeline::translates("vertex", &vertex)?;
++        pixel.as_deref().map(|p| pipeline::translates("pixel", p)).transpose()?;
++    }
++    #[cfg(windows)]
++    let graphics = pipeline::host::GraphicsState::linked(&regs, &layout).map_err(|e| format!("state with {e}"))?;
++    Ok(pipeline::create_linked(
++        key,
++        &vertex,
++        pixel.as_deref(),
++        #[cfg(windows)]
++        graphics,
++        iid,
++        out,
++    ))
++}
++
++/// Device method 0x218 (`DeserializeComputePipelineStateX`): a compute
++/// pipeline, as `(this, description, interface id, out)`.
++///
++/// ```text
++/// 0       the root signature
++/// 1, 2    the register packet (0x1c bytes: group size, wave size,
++///         COMPUTE_PGM_RSRC1 and 2)
++/// 3, 4    the pipeline's metadata (0x14 bytes, a hash first)
++/// 5-8     the program's code and its metadata
++/// ```
++///
++/// They are the four blocks of the `FSPX` part a container of another
++/// compiler carries (`victory_shader::native::fspx_program`), so the
++/// program becomes one such container of ours and from there it is a
++/// pipeline like one of `CreateComputePipelineState`. Descriptions are told
++/// apart by their first word, packet, both metadata blocks and the code's
++/// hash: what is read of one seen before.
++///
++/// shortcut: a program of the ray-tracing structure builder (one with a
++/// spilled user-data table) is refused: the builder runs all its pipelines
++/// or none (`pipeline::of_builder`), and only containers are counted there.
++pub(super) extern "system" fn create_compute(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
++    if !on()[1] {
++        return super::unknown_pipeline::<0x218>(this, desc, iid, out);
++    }
++    let hr = match compute_pipeline(desc, iid, out) {
++        Ok(hr) => hr,
++        Err(why) => {
++            if let Some(why) = why {
++                refused("0x218", why);
++            }
++            null_out(out)
++        }
++    };
++    note(1, hr >= 0);
++    hr
++}
++
++/// As [`linked_pipeline`], for device method 0x218.
++fn compute_pipeline(desc: *const u8, iid: *const Iid, out: *mut This) -> Result<HRESULT, Option<String>> {
++    // (The words past the compute stage's are not the title's.)
++    let w = words(desc)?;
++    let packet = block("a register packet", w[1], w[2], STATE_CAP)?;
++    let pipeline_meta = block("pipeline metadata", w[3], w[4], STATE_CAP)?;
++    let meta = block("program metadata", w[STAGES + 2], w[STAGES + 3], META_CAP)?;
++    let mut hash = [0u8; HASH_BYTES];
++    if w[STAGES + 1] < HASH_BYTES as u64 || !read_title(w[STAGES], &mut hash) {
++        return Err(Some("program code that is not readable".into()));
++    }
++    let mut key = blake3::Hasher::new();
++    key.update(b"compute");
++    for k in [0, 2, 4, STAGES + 1, STAGES + 3] {
++        key.update(&w[k].to_le_bytes());
++    }
++    key.update(&packet).update(&pipeline_meta).update(&meta).update(&hash);
++    let key = *key.finalize().as_bytes();
++    if let Some(hr) = pipeline::deserialized_again(&key, iid, out) {
++        return if hr == E_NOTIMPL { Err(None) } else { Ok(hr) };
++    }
++    compute_new(key, &w, &packet, &pipeline_meta, &meta, iid, out).map_err(|why| {
++        pipeline::refuse_deserialized(key);
++        Some(why)
++    })
++}
++
++/// A pipeline of a description of device method 0x218 not seen before.
++fn compute_new(
++    key: [u8; 32],
++    w: &[u64],
++    packet: &[u8],
++    pipeline_meta: &[u8],
++    meta: &[u8],
++    iid: *const Iid,
++    out: *mut This,
++) -> Result<HRESULT, String> {
++    use victory_shader::native::{deserialized_compute_container, fspx_program};
++    let code = block("program code", w[STAGES], w[STAGES + 1], CODE_CAP)?;
++    let container = deserialized_compute_container(packet, pipeline_meta, &code, meta)
++        .map_err(|e| format!("a compute program: {e}"))?;
++    // (`deserialized_compute_container` has read the part back once)
++    let c = victory_shader::Container::parse(&container).map_err(|e| e.to_string())?;
++    let part = c.part(victory_shader::FourCC::ACCC).ok_or("no part")?;
++    let program = fspx_program(part.data).map_err(|e| e.to_string())?;
++    if victory_shader::spill::is_spilled(&program) {
++        return Err("a program of the structure builder".into());
++    }
++    if check() {
++        pipeline::translates("compute", &container)?;
++    }
++    Ok(pipeline::create_deserialized_compute(key, &container, iid, out))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::device::device;
++    use crate::object::{self, S_OK, slot};
++
++    type Create = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
++
++    /// Calls method `at` with the description `w`; what it answered and
++    /// what it left in `out` (which holds something of the title's stack
++    /// until it is written).
++    fn make(at: usize, w: &[u64; WORDS]) -> (HRESULT, This) {
++        let mut p = device();
++        let hr = slot::<Create>(device(), at)(device(), w.as_ptr().cast(), &object::IUNKNOWN, &mut p);
++        (hr, p)
++    }
++
++    fn release(p: This) {
++        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
++    }
++
++    /// A linked program of no instructions, as device method 0x1c8 gets
++    /// one (`victory_shader::native::linked_program`): its code, with the
++    /// hash (0, `tag`, 0, `!tag`) in the two leading `v_nop`s, `s_endpgm`
++    /// and the ten dwords after it, and its metadata, the hash record alone.
++    fn linked_program(tag: u32) -> (Vec<u8>, Vec<u8>) {
++        let mut code = vec![0xD580_0000, 0x03FE_0100, tag, 0xD580_0000, 0x03FE_0100, !tag, 0xBF81_0000];
++        code.extend([0xBF9F_0000; 10]);
++        let meta = [2, 0x24, 7, 0x440 | 1 << 15, 0x43, 0, tag, 0, !tag, 0, 0, 0];
++        (bytes(&code), bytes(&meta))
++    }
++
++    fn bytes(w: &[u32]) -> Vec<u8> {
++        w.iter().flat_map(|w| w.to_le_bytes()).collect()
++    }
++
++    /// A description whose blocks are `blocks`, each at the word it names.
++    fn description(blocks: &[(usize, &[u8])]) -> [u64; WORDS] {
++        let mut w = [0; WORDS];
++        w[0] = 0x1c8;
++        for &(k, block) in blocks {
++            w[k] = block.as_ptr() as u64;
++            w[k + 1] = block.len() as u64;
++        }
++        w
++    }
++
++    #[test]
++    fn linked_descriptions_give_pipelines_and_one_seen_before_shares_its_first() {
++        // The register image of a pipeline without interpolants (its last
++        // section, of 17 dwords, at +0x138), and formats without an input
++        // element (4 bytes after +0x4c: their count), for triangles.
++        let mut image = vec![0u8; 0x17c];
++        image[0x28..0x2c].copy_from_slice(&0x0044_011c_u32.to_le_bytes());
++        let mut layout = vec![0u8; 0x50];
++        (layout[0x26], layout[0x38]) = (3, 4);
++        let (code, meta) = linked_program(0x01c8_0001);
++        let of = |image: &[u8], layout: &[u8], code: &[u8], meta: &[u8]| {
++            description(&[(1, image), (3, layout), (VERTEX, code), (VERTEX + 2, meta)])
++        };
++
++        let (hr, p) = make(0x1c8, &of(&image, &layout, &code, &meta));
++        assert_eq!(hr, S_OK);
++        assert!(!p.is_null() && p != device());
++        // The same description from other memory: an object of its own, of
++        // the same containers and the same host pipeline to be.
++        let copy = (image.clone(), layout.clone(), code.clone(), meta.clone());
++        let (hr, q) = make(0x1c8, &of(&copy.0, &copy.1, &copy.2, &copy.3));
++        assert_eq!(hr, S_OK);
++        assert_ne!(p, q);
++        assert!(pipeline::shares(p, q));
++        // Other state is another description, of the same programs.
++        let mut points = layout.clone();
++        points[0x26] = 1;
++        let (hr, r) = make(0x1c8, &of(&image, &points, &code, &meta));
++        assert_eq!(hr, S_OK);
++        #[cfg(windows)]
++        assert!(!pipeline::shares(p, r));
++        for p in [p, q, r] {
++            release(p);
++        }
++
++        // Refused, with `out` null: code and metadata of different programs
++        // (the second time from what is remembered of the first), state the
++        // parsers do not know, a geometry program, a further stage, no
++        // description.
++        let (other, _) = linked_program(0x01c8_0002);
++        let mismatched = of(&image, &layout, &other, &meta);
++        let unknown = of(&image[4..], &layout, &code, &meta);
++        let geometry = description(&[(1, &image), (3, &layout), (GEOMETRY, &code), (GEOMETRY + 2, &meta)]);
++        let mut further = of(&image, &layout, &code, &meta);
++        further[WORDS - 4] = code.as_ptr() as u64;
++        for w in [&mismatched, &mismatched, &unknown, &geometry, &further] {
++            assert_eq!(make(0x1c8, w), (E_NOTIMPL, std::ptr::null()));
++        }
++        let mut p = device();
++        let hr = slot::<Create>(device(), 0x1c8)(device(), std::ptr::null(), &object::IUNKNOWN, &mut p);
++        assert_eq!((hr, p), (E_NOTIMPL, std::ptr::null()));
++    }
++
++    /// A compute program as device method 0x218 gets it: code of
++    /// `s_endpgm` after the hash (0, `tag`, 0, `!tag`), its metadata with
++    /// the hash record alone, a packet of 64 threads in a wave of 32 with
++    /// `rsrc2`, and the pipeline's metadata.
++    fn compute_program(tag: u32, rsrc2: u32) -> [Vec<u8>; 4] {
++        let code = bytes(&[0xD580_0000, 0x03FE_0100, tag, 0xD580_0000, 0x03FE_0100, !tag, 0xBF81_0000, 0xBF9F_0000]);
++        let meta = bytes(&[0x403, 0x24, 8, 0, 0, 0x440 | 1 << 15, 0x43, 0, tag, 0, !tag, 0, 0, 0]);
++        let packet = bytes(&[0, 0, 0, 64 | 1 << 16, 1 | 1 << 20, 0x01, rsrc2]);
++        [packet, bytes(&[tag, 3, 0, 0, 0]), code, meta]
++    }
++
++    #[test]
++    fn compute_descriptions_give_pipelines_and_one_seen_before_shares_its_first() {
++        let of = |[packet, pipeline_meta, code, meta]: &[Vec<u8>; 4]| {
++            description(&[(1, packet), (3, pipeline_meta), (STAGES, code), (STAGES + 2, meta)])
++        };
++        let program = compute_program(0x0218_0001, 0x84);
++        let (hr, p) = make(0x218, &of(&program));
++        assert_eq!(hr, S_OK);
++        assert!(!p.is_null() && p != device());
++        let (hr, q) = make(0x218, &of(&program.clone()));
++        assert_eq!(hr, S_OK);
++        assert_ne!(p, q);
++        assert!(pipeline::shares(p, q));
++        // Another packet is another pipeline.
++        let (hr, r) = make(0x218, &of(&compute_program(0x0218_0001, 0x86)));
++        assert_eq!(hr, S_OK);
++        assert!(!pipeline::shares(p, r));
++        for p in [p, q, r] {
++            release(p);
++        }
++
++        // Refused, with `out` null: code of another program, a packet of
++        // another size, no description.
++        let mut mismatched = compute_program(0x0218_0002, 0x84);
++        mismatched[2] = compute_program(0x0218_0003, 0x84)[2].clone();
++        let mut short = compute_program(0x0218_0004, 0x84);
++        short[0].truncate(0x18);
++        for w in [&of(&mismatched), &of(&mismatched), &of(&short)] {
++            assert_eq!(make(0x218, w), (E_NOTIMPL, std::ptr::null()));
++        }
++        let mut p = device();
++        let hr = slot::<Create>(device(), 0x218)(device(), std::ptr::null(), &object::IUNKNOWN, &mut p);
++        assert_eq!((hr, p), (E_NOTIMPL, std::ptr::null()));
++    }
++
++    /// What a run with `VICTORY_PSO_DUMP` wrote of the descriptions of the
++    /// method `slot` ("1c8", "218"), when the worktree has it
++    /// (`.agente/pso-dump`; no game data is kept in the repository): each
++    /// description's name, and its blocks by the word that names them.
++    fn dumped(slot: &str) -> Vec<(String, Vec<(usize, Vec<u8>)>)> {
++        let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.agente/pso-dump"));
++        let mut all: Vec<(String, Vec<(usize, Vec<u8>)>)> = Vec::new();
++        let mut names: Vec<String> = std::fs::read_dir(&dir)
++            .into_iter()
++            .flatten()
++            .flatten()
++            .map(|e| e.file_name().to_string_lossy().into_owned())
++            .collect();
++        names.sort();
++        let prefix = format!("{slot}-");
++        for name in names {
++            // "<slot>-<description>-w<word>-<address>.bin"
++            let part = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".bin"));
++            let mut parts = part.into_iter().flat_map(|n| n.split('-'));
++            let (Some(d), Some(word)) = (parts.next(), parts.next()) else {
++                continue;
++            };
++            let Some(word) = word.strip_prefix('w').and_then(|w| w.parse().ok()) else {
++                continue;
++            };
++            // (The compute dumps read on past the description, into the next one.)
++            if slot == "218" && word > STAGES + 2 {
++                continue;
++            }
++            let Ok(block) = std::fs::read(dir.join(&name)) else {
++                continue;
++            };
++            match all.last_mut() {
++                Some(last) if last.0 == d => last.1.push((word, block)),
++                _ => all.push((d.to_owned(), vec![(word, block)])),
++            }
++        }
++        all
++    }
++
++    /// Every description dumped gets a pipeline, but the one of a geometry
++    /// program; and with a host GPU each pipeline's programs translate and
++    /// the host takes them with the state read from the registers, but for
++    /// one pixel program that reads the fixed-point position, which the
++    /// translation has not, and the compute programs that do not translate
++    /// yet (`victory_shader`'s test of them names them).
++    #[test]
++    fn dumped_descriptions_give_pipelines() {
++        let mut without: Vec<String> = Vec::new();
++        for slot in ["1c8", "218"] {
++            for (d, blocks) in dumped(slot) {
++                let refs: Vec<(usize, &[u8])> = blocks.iter().map(|(k, b)| (*k, &b[..])).collect();
++                let w = description(&refs);
++                let (hr, p) = make(if slot == "1c8" { 0x1c8 } else { 0x218 }, &w);
++                if slot == "1c8" && w[VERTEX] == 0 {
++                    assert_eq!((hr, p), (E_NOTIMPL, std::ptr::null()), "{d}");
++                    continue;
++                }
++                assert_eq!(hr, S_OK, "{slot} {d}");
++                #[cfg(windows)]
++                if crate::host::host().is_some()
++                    && let Err(why) = pipeline::made_now(p)
++                {
++                    without.push(format!("{slot} {d}: {why}"));
++                }
++                release(p);
++            }
++        }
++        eprintln!("no host pipeline: {without:#?}");
++        assert!(without.len() <= 6, "no host pipeline: {without:#?}");
++    }
++}
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 0246bac8..0c19a45b 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -9,7 +9,8 @@
+ //! containers are shared by content hash and translated once, on first
+ //! use (decision 0003).
+ //!
+-//! shortcut: only vertex plus pixel pipelines from streams and compute
++//! shortcut: only vertex plus pixel pipelines from streams or of linked
++//! programs (device method 0x1c8, [`create_linked`]) and compute
+ //! pipelines get host pipelines; mesh, tessellation and geometry stages,
+ //! and the plain graphics description, keep their containers only. The 32-byte
+ //! packet after the header stays zero: titles only copy it inline, which
+@@ -573,22 +574,48 @@ fn hand_out(
+     iid: *const Iid,
+     out: *mut This,
+ ) -> HRESULT {
+-    tracing::trace!(?shaders, "pipeline state");
+-    #[cfg(windows)]
+-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+-    #[cfg(windows)]
+-    known::note(host.key(), &shaders, host.graphics.as_deref());
+-    #[cfg(windows)]
+-    make::early(&host);
+     #[cfg(windows)]
+     let builder = of_builder(&shaders);
+     #[cfg(windows)]
++    let host = pending(&shaders, graphics);
++    #[cfg(windows)]
+     if builder {
+         // Another stage: the group is looked at again at its next dispatch.
+         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+         b.pipelines.push(host.clone());
+         b.whole = false;
+     }
++    hand_out_of(
++        shaders,
++        #[cfg(windows)]
++        host,
++        #[cfg(windows)]
++        builder,
++        iid,
++        out,
++    )
++}
++
++/// What the host pipeline of a new title pipeline will be made from: noted
++/// among the pipelines known, and started early if a run drew with it.
++#[cfg(windows)]
++fn pending(shaders: &[Arc<Shader>], graphics: Option<Box<host::GraphicsState>>) -> Arc<make::Pending> {
++    let host = Arc::new(make::Pending::new(shaders.to_vec(), graphics));
++    known::note(host.key(), shaders, host.graphics.as_deref());
++    make::early(&host);
++    host
++}
++
++/// A pipeline object for the title, of `shaders` and the host pipeline
++/// `host` is or will be (another object may share it: [`create_linked`]).
++fn hand_out_of(
++    shaders: Vec<Arc<Shader>>,
++    #[cfg(windows)] host: Arc<make::Pending>,
++    #[cfg(windows)] builder: bool,
++    iid: *const Iid,
++    out: *mut This,
++) -> HRESULT {
++    tracing::trace!(?shaders, "pipeline state");
+     let pipeline = Box::new(Pipeline {
+         object: Object::new(&FUNCTIONS),
+         packet: [0; 8],
+@@ -602,6 +629,175 @@ fn hand_out(
+     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+ }
+ 
++/// What the pipelines of one description of device method 0x1c8 or 0x218
++/// are handed out from.
++struct Linked {
++    shaders: Vec<Arc<Shader>>,
++    #[cfg(windows)]
++    host: Arc<make::Pending>,
++}
++
++/// Device methods 0x1c8's and 0x218's descriptions by key (`crate::device`:
++/// what tells one from another), `None` for one that was refused. The title
++/// passes the same programs in many descriptions, and may pass a
++/// description again: each time it gets an object of its own, of the same
++/// shaders and the same host pipeline, and its programs are not read,
++/// checked or made into containers again.
++static LINKED: Mutex<Option<HashMap<[u8; 32], Option<Linked>>>> = Mutex::new(None);
++
++/// The answer to a description of device method 0x1c8 or 0x218 seen before: a new
++/// pipeline object and `S_OK`, or `E_NOTIMPL` for one that was refused
++/// (`out` is left as it is). `None` for a description not seen yet.
++pub(crate) fn deserialized_again(key: &[u8; 32], iid: *const Iid, out: *mut This) -> Option<HRESULT> {
++    let linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
++    let known = linked.as_ref()?.get(key)?;
++    let Some(known) = known else {
++        return Some(object::E_NOTIMPL);
++    };
++    let shaders = known.shaders.clone();
++    #[cfg(windows)]
++    let host = known.host.clone();
++    drop(linked);
++    Some(hand_out_of(
++        shaders,
++        #[cfg(windows)]
++        host,
++        #[cfg(windows)]
++        false,
++        iid,
++        out,
++    ))
++}
++
++/// Whether two pipelines are of the same containers and, where there are
++/// host pipelines, of the same one (for the test of device method 0x1c8).
++#[cfg(test)]
++pub(crate) fn shares(a: This, b: This) -> bool {
++    let (a, b) = (pipeline(a), pipeline(b));
++    let same = a.shaders.len() == b.shaders.len() && a.shaders.iter().zip(&b.shaders).all(|(x, y)| Arc::ptr_eq(x, y));
++    #[cfg(windows)]
++    let same = same && Arc::ptr_eq(&a.host, &b.host);
++    same
++}
++
++/// Makes a pipeline's host pipeline on this thread, as its first draw would
++/// have a worker do; `Err` says which of its shaders does not translate, or
++/// that the host refused it (for the test of device method 0x1c8).
++#[cfg(all(test, windows))]
++pub(crate) fn made_now(this: This) -> Result<(), String> {
++    let p = pipeline(this);
++    for s in &p.shaders {
++        if let Err(e) = translate(&s.container) {
++            return Err(format!("{s:?}: {e}"));
++        }
++    }
++    match make::now(&p.host) {
++        true => Ok(()),
++        false => Err(format!("{:?}: no host pipeline", p.shaders)),
++    }
++}
++
++/// Whether the container `bytes` translates, translating it now (it is
++/// kept for its pipelines' first use): `Err` says why not
++/// (`VICTORY_PSO_DESERIALIZE_CHECK`). Without a host device nothing is
++/// translated yet, and it is taken to.
++pub(crate) fn translates(stage: &'static str, bytes: &[u8]) -> Result<(), String> {
++    // Before the host device stands, how shaders are translated is not known
++    // yet (raw twins, the view heap's limit): refused, so that the title keeps
++    // to what it does without the pipeline instead of drawing with programs
++    // that turn out not to translate (2,101 compute programs did at boot).
++    #[cfg(windows)]
++    if crate::host::host().is_none() {
++        return Err(format!("a {stage} program asked for before the host device stands"));
++    }
++    #[cfg(windows)]
++    if shader(stage, bytes).translated().is_none() {
++        return Err(format!("a {stage} program that does not translate"));
++    }
++    #[cfg(not(windows))]
++    let _ = (stage, bytes);
++    Ok(())
++}
++
++/// Remembers that the description `key` of device method 0x1c8 or 0x218 is refused.
++pub(crate) fn refuse_deserialized(key: [u8; 32]) {
++    let mut linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
++    linked.get_or_insert_with(HashMap::new).insert(key, None);
++}
++
++/// A pipeline of device method 0x1c8: its linked vertex program and pixel
++/// program, if it has one, as containers of ours
++/// (`victory_shader::native::linked_container`), and its graphics state.
++/// From here on it is a pipeline like one from a stream
++/// ([`create_stream`]); the description `key` is answered from it from now
++/// on ([`deserialized_again`]).
++pub(crate) fn create_linked(
++    key: [u8; 32],
++    vertex: &[u8],
++    pixel: Option<&[u8]>,
++    #[cfg(windows)] graphics: host::GraphicsState,
++    iid: *const Iid,
++    out: *mut This,
++) -> HRESULT {
++    let mut linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
++    // Made under the lock: of two threads that create one description at
++    // once, the second finds the first one's host pipeline.
++    let known = linked.get_or_insert_with(HashMap::new).entry(key).or_insert(None);
++    let known = known.get_or_insert_with(|| {
++        let mut shaders = vec![shader("vertex", vertex)];
++        shaders.extend(pixel.map(|p| shader("pixel", p)));
++        Linked {
++            #[cfg(windows)]
++            host: pending(&shaders, Some(Box::new(graphics))),
++            shaders,
++        }
++    });
++    let shaders = known.shaders.clone();
++    #[cfg(windows)]
++    let host = known.host.clone();
++    drop(linked);
++    hand_out_of(
++        shaders,
++        #[cfg(windows)]
++        host,
++        #[cfg(windows)]
++        false,
++        iid,
++        out,
++    )
++}
++
++/// A pipeline of device method 0x218: its program as a container of ours
++/// (`victory_shader::native::deserialized_compute_container`). From here on
++/// it is a pipeline like one of `CreateComputePipelineState`
++/// ([`create_compute`]); the description `key` is answered from it from
++/// now on ([`deserialized_again`]).
++pub(crate) fn create_deserialized_compute(key: [u8; 32], container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
++    let mut linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
++    let known = linked.get_or_insert_with(HashMap::new).entry(key).or_insert(None);
++    let known = known.get_or_insert_with(|| {
++        let shaders = vec![shader("compute", container)];
++        Linked {
++            #[cfg(windows)]
++            host: pending(&shaders, None),
++            shaders,
++        }
++    });
++    let shaders = known.shaders.clone();
++    #[cfg(windows)]
++    let host = known.host.clone();
++    drop(linked);
++    hand_out_of(
++        shaders,
++        #[cfg(windows)]
++        host,
++        #[cfg(windows)]
++        false,
++        iid,
++        out,
++    )
++}
++
+ /// Device method.
+ pub(crate) extern "system" fn create_graphics(
+     _: This,
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index a797204b..69c6f037 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -244,6 +244,147 @@ impl GraphicsState {
+         }
+     }
+ 
++    /// The state of a pipeline of device method 0x1c8, from the register
++    /// image and the block of formats and input layout the title passes with
++    /// its linked programs (`victory_shader::native`): the console's own
++    /// registers in place of D3D12's descriptions. `Err` names what the
++    /// host has no equal for, or what the registers do not say.
++    ///
++    /// Blend state is `CB_BLEND<n>_CONTROL` and `CB_COLOR_CONTROL`; a
++    /// target the pixel program does not export to
++    /// (`SPI_SHADER_COL_FORMAT`) is not written. Depth and stencil are
++    /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL` and `DB_STENCILREFMASK`,
++    /// whose places in the image are a guess that decodes sensibly in every
++    /// image seen (`GraphicsRegs`).
++    /// shortcut: the image's rasterizer registers are not identified:
++    /// nothing is culled, and fill, bias and clipping are D3D12's defaults.
++    /// (The pipelines seen draw the interface and full-screen rectangles; a
++    /// pipeline that relied on culling draws its back faces too.)
++    pub(crate) fn linked(
++        regs: &victory_shader::GraphicsRegs,
++        layout: &victory_shader::InputLayout,
++    ) -> Result<GraphicsState, &'static str> {
++        let mut g = GraphicsState::default();
++        // `CB_COLOR_CONTROL`: mode 0 writes no colour, 1 draws; ROP3 0xcc
++        // copies the source.
++        let colour = match (regs.cb_color_control >> 4 & 7, regs.cb_color_control >> 16 & 0xFF) {
++            (0, _) => false,
++            (1, 0xCC) => true,
++            _ => return Err("a colour mode or raster operation that is no plain drawing"),
++        };
++        g.blend.IndependentBlendEnable = true.into();
++        for (i, target) in g.blend.RenderTarget.iter_mut().enumerate() {
++            let exported = regs.col_format >> (4 * i) & 0xF != 0;
++            if !(colour && exported) {
++                target.RenderTargetWriteMask = 0;
++            }
++            // SRCBLEND 0-4, COMB_FCN 5-7, DESTBLEND 8-12, the same for alpha
++            // from bit 16, SEPARATE_ALPHA_BLEND 29, ENABLE 30.
++            let c = regs.blend[i];
++            if c >> 30 & 1 == 0 {
++                continue;
++            }
++            let (src, dest, op) = (blend_factor(c & 0x1F)?, blend_factor(c >> 8 & 0x1F)?, blend_op(c >> 5 & 7)?);
++            let separate = c >> 29 & 1 != 0;
++            let (a_src, a_dest, a_op) = if separate {
++                (blend_factor(c >> 16 & 0x1F)?, blend_factor(c >> 24 & 0x1F)?, blend_op(c >> 21 & 7)?)
++            } else {
++                (src, dest, op)
++            };
++            target.BlendEnable = true.into();
++            (target.SrcBlend, target.DestBlend, target.BlendOp) = (src, dest, op);
++            // (alpha's factor of a colour is its alpha: D3D12 has no other)
++            (target.SrcBlendAlpha, target.DestBlendAlpha, target.BlendOpAlpha) = (alpha_factor(a_src), alpha_factor(a_dest), a_op);
++        }
++        g.sample_mask = layout.sample_mask;
++        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
++
++        // `DB_DEPTH_CONTROL`: STENCIL_ENABLE 0, Z_ENABLE 1, Z_WRITE_ENABLE 2,
++        // DEPTH_BOUNDS_ENABLE 3, ZFUNC 4-6, BACKFACE_ENABLE 7, STENCILFUNC
++        // 8-10, STENCILFUNC_BF 20-22. The compare functions are D3D12's less one.
++        let d = regs.db_depth_control;
++        let func = |n: u32| D3D12_COMPARISON_FUNC((n & 7) as i32 + 1);
++        g.depth.DepthEnable = (d >> 1 & 1 != 0).into();
++        g.depth.DepthWriteMask = if d >> 2 & 1 != 0 {
++            D3D12_DEPTH_WRITE_MASK_ALL
++        } else {
++            D3D12_DEPTH_WRITE_MASK_ZERO
++        };
++        g.depth.DepthFunc = func(d >> 4);
++        g.depth_bounds = d >> 3 & 1 != 0;
++        if d & 1 != 0 {
++            // `DB_STENCILREFMASK`: mask 8-15, write mask 16-23, the value the
++            // adding operations add 24-31. `DB_STENCIL_CONTROL`: fail, pass,
++            // depth-fail, 4 bits each, then the back face's.
++            let [front, back] = regs.db_stencil_ref_mask;
++            let one = |masks: u32| masks >> 24 == 1;
++            let face = |f: u32, ops: u32, adds_one: bool| -> Result<D3D12_DEPTH_STENCILOP_DESC, &'static str> {
++                Ok(D3D12_DEPTH_STENCILOP_DESC {
++                    StencilFailOp: stencil_op(ops & 0xF, adds_one)?,
++                    StencilPassOp: stencil_op(ops >> 4 & 0xF, adds_one)?,
++                    StencilDepthFailOp: stencil_op(ops >> 8 & 0xF, adds_one)?,
++                    StencilFunc: func(f),
++                })
++            };
++            g.depth.StencilEnable = true.into();
++            g.depth.FrontFace = face(d >> 8, regs.db_stencil_control, one(front))?;
++            g.depth.BackFace = if d >> 7 & 1 != 0 {
++                if (front ^ back) & 0x00FF_FF00 != 0 {
++                    return Err("stencil masks that differ between the faces");
++                }
++                face(d >> 20, regs.db_stencil_control >> 12, one(back))?
++            } else {
++                g.depth.FrontFace
++            };
++            g.depth.StencilReadMask = (front >> 8) as u8;
++            g.depth.StencilWriteMask = (front >> 16) as u8;
++        }
++
++        g.names = layout
++            .elements
++            .iter()
++            .map(|e| CString::new(e.name.as_str()))
++            .collect::<Result<_, _>>()
++            .map_err(|_| "an input element's name")?;
++        if layout.elements.iter().any(|e| e.slot >= 32) {
++            return Err("an input slot the host has not");
++        }
++        g.inputs = layout
++            .elements
++            .iter()
++            .zip(&g.names)
++            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
++                SemanticName: PCSTR(name.as_ptr().cast()),
++                SemanticIndex: e.index,
++                Format: DXGI_FORMAT(crate::resource::pc_format(e.format) as i32),
++                InputSlot: e.slot,
++                AlignedByteOffset: e.offset,
++                InputSlotClass: if e.per_instance {
++                    D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
++                } else {
++                    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
++                },
++                InstanceDataStepRate: e.step_rate,
++            })
++            .collect();
++        // Points, lines, triangles, and the console's rectangles.
++        if !matches!(i32::from(layout.topology), 1..=3 | RECTANGLES) {
++            return Err("a primitive topology type not seen from this method");
++        }
++        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(layout.topology.into());
++        let targets = usize::from(layout.targets);
++        if targets > 8 {
++            return Err("more render targets than there are");
++        }
++        g.targets.NumRenderTargets = targets as u32;
++        for (to, &format) in g.targets.RTFormats.iter_mut().zip(&layout.target_formats[..targets]) {
++            let format = crate::resource::pc_format(format.into());
++            to.0 = crate::resource::target_format(format) as i32;
++        }
++        g.depth_format = DXGI_FORMAT(crate::resource::pc_format(layout.depth_format.into()) as i32);
++        Ok(g)
++    }
++
+     /// Everything the state holds, as text: part of a pipeline's name in
+     /// the library and of the key a title pipeline is started early by.
+     pub(crate) fn describe(&self) -> String {
+@@ -331,6 +472,77 @@ impl GraphicsState {
+     }
+ }
+ 
++/// A blend factor of `CB_BLEND<n>_CONTROL` as D3D12's. The console's
++/// 11 and 12 (both sources' alpha) have none.
++fn blend_factor(raw: u32) -> Result<D3D12_BLEND, &'static str> {
++    Ok(match raw {
++        0 => D3D12_BLEND_ZERO,
++        1 => D3D12_BLEND_ONE,
++        2 => D3D12_BLEND_SRC_COLOR,
++        3 => D3D12_BLEND_INV_SRC_COLOR,
++        4 => D3D12_BLEND_SRC_ALPHA,
++        5 => D3D12_BLEND_INV_SRC_ALPHA,
++        6 => D3D12_BLEND_DEST_ALPHA,
++        7 => D3D12_BLEND_INV_DEST_ALPHA,
++        8 => D3D12_BLEND_DEST_COLOR,
++        9 => D3D12_BLEND_INV_DEST_COLOR,
++        10 => D3D12_BLEND_SRC_ALPHA_SAT,
++        13 => D3D12_BLEND_BLEND_FACTOR,
++        14 => D3D12_BLEND_INV_BLEND_FACTOR,
++        15 => D3D12_BLEND_SRC1_COLOR,
++        16 => D3D12_BLEND_INV_SRC1_COLOR,
++        17 => D3D12_BLEND_SRC1_ALPHA,
++        18 => D3D12_BLEND_INV_SRC1_ALPHA,
++        19 => D3D12_BLEND_ALPHA_FACTOR,
++        20 => D3D12_BLEND_INV_ALPHA_FACTOR,
++        _ => return Err("a blend factor the host has not"),
++    })
++}
++
++/// The factor that scales alpha as `factor` scales colour: D3D12 takes no
++/// colour factor for the alpha channel.
++fn alpha_factor(factor: D3D12_BLEND) -> D3D12_BLEND {
++    match factor {
++        D3D12_BLEND_SRC_COLOR => D3D12_BLEND_SRC_ALPHA,
++        D3D12_BLEND_INV_SRC_COLOR => D3D12_BLEND_INV_SRC_ALPHA,
++        D3D12_BLEND_DEST_COLOR => D3D12_BLEND_DEST_ALPHA,
++        D3D12_BLEND_INV_DEST_COLOR => D3D12_BLEND_INV_DEST_ALPHA,
++        D3D12_BLEND_SRC1_COLOR => D3D12_BLEND_SRC1_ALPHA,
++        D3D12_BLEND_INV_SRC1_COLOR => D3D12_BLEND_INV_SRC1_ALPHA,
++        other => other,
++    }
++}
++
++/// A combine function of `CB_BLEND<n>_CONTROL` as D3D12's.
++fn blend_op(raw: u32) -> Result<D3D12_BLEND_OP, &'static str> {
++    Ok(match raw {
++        0 => D3D12_BLEND_OP_ADD,
++        1 => D3D12_BLEND_OP_SUBTRACT,
++        2 => D3D12_BLEND_OP_MIN,
++        3 => D3D12_BLEND_OP_MAX,
++        4 => D3D12_BLEND_OP_REV_SUBTRACT,
++        _ => return Err("a blend function the host has not"),
++    })
++}
++
++/// A stencil operation of `DB_STENCIL_CONTROL` as D3D12's. The console's
++/// adding operations add a value of their own, the host's one
++/// (`adds_one`: the value is 1); it also sets all bits, replaces with that
++/// value, and combines bitwise, which the host does not.
++fn stencil_op(raw: u32, adds_one: bool) -> Result<D3D12_STENCIL_OP, &'static str> {
++    Ok(match raw {
++        0 => D3D12_STENCIL_OP_KEEP,
++        1 => D3D12_STENCIL_OP_ZERO,
++        3 => D3D12_STENCIL_OP_REPLACE,
++        5 if adds_one => D3D12_STENCIL_OP_INCR_SAT,
++        6 if adds_one => D3D12_STENCIL_OP_DECR_SAT,
++        7 => D3D12_STENCIL_OP_INVERT,
++        8 if adds_one => D3D12_STENCIL_OP_INCR,
++        9 if adds_one => D3D12_STENCIL_OP_DECR,
++        _ => return Err("a stencil operation the host has not"),
++    })
++}
++
+ /// One input element: vertex buffer slot, byte offset, format.
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct Input {
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 60525131..632eedaf 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -161,7 +161,7 @@ pub(crate) fn translation() -> [u8; 32] {
+ pub fn precompile(container: &[u8]) -> Result<bool, String> {
+     let _ = crate::host::host();
+     let misses = MISSES.load(Ordering::Relaxed);
+-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
++    let translate = translate_guarded;
+     match CACHE.get() {
+         Some(cache) => cached(cache, &build(), container, translate, true)?,
+         None => translate(container)?,
+@@ -173,13 +173,31 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
+ /// The translation of a console shader container, from the cache when
+ /// there is one.
+ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
++    let translate = translate_guarded;
+     match CACHE.get() {
+         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+         None => translate(container),
+     }
+ }
+ 
++/// The translator's answer for a container. A translator panic (a bug of
++/// ours on a program it gets this far in, such as some of the title's
++/// deserialized pipelines of device methods 0x1c8 and 0x218) is a program
++/// that does not translate, not a crash (archie 47b99a6d guarded the 0x218
++/// check so).
++fn translate_guarded(c: &[u8]) -> Result<HostShader, String> {
++    match std::panic::catch_unwind(|| victory_shader::emit::translate(c)) {
++        Ok(done) => done.map_err(|e| e.to_string()),
++        Err(p) => Err(format!(
++            "the translator panicked: {}",
++            p.downcast_ref::<&str>()
++                .map(|s| (*s).to_owned())
++                .or_else(|| p.downcast_ref::<String>().cloned())
++                .unwrap_or_default()
++        )),
++    }
++}
++
+ /// The cache entry's converter: the build and the container in, the
+ /// encoded translation out. `ran` tells a miss from a hit.
+ struct Translate<'a, F> {
+diff --git a/crates/victory-shader/src/dxbc.rs b/crates/victory-shader/src/dxbc.rs
+index 8d5bd73e..e301f1aa 100644
+--- a/crates/victory-shader/src/dxbc.rs
++++ b/crates/victory-shader/src/dxbc.rs
+@@ -131,8 +131,8 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
+         .ok_or(ShaderError::Malformed("truncated"))
+ }
+ 
+-/// Builds a container from parts (test helper).
+-#[cfg(test)]
++/// Builds a container from parts, its digest zero: for the containers we
++/// make ourselves (`crate::native::linked_container`) and for tests.
+ pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+     let table = HEADER_SIZE + 4 * parts.len();
+     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index 18e0a31d..e8452c72 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -835,6 +835,11 @@ impl Module {
+                 let inst = &self.insts[i as usize];
+                 let rel = |v: V| {
+                     let a = abs(v);
++                    if a >= inst_id {
++                        // Which instruction, reading what (to find the lowering that
++                        // put a use before its definition).
++                        eprintln!("FORWARD-REF in {:?} reads {:?}", inst.op, match v { V::Inst(k) => self.insts.get(k as usize).map(|d| format!("{:?}", d.op)), _ => None });
++                    }
+                     assert!(a < inst_id, "forward reference outside a phi");
+                     u64::from(inst_id - a)
+                 };
+diff --git a/crates/victory-shader/src/emit/linked.rs b/crates/victory-shader/src/emit/linked.rs
+new file mode 100644
+index 00000000..6d390277
+--- /dev/null
++++ b/crates/victory-shader/src/emit/linked.rs
+@@ -0,0 +1,362 @@
++//! The signatures of a linked program (`crate::linked`), which has no
++//! container to take them from: the vertex inputs are the pipeline's input
++//! elements the code fetches, the vertex outputs and pixel inputs the
++//! parameters the stages meet by, the pixel outputs the render targets the
++//! code exports to.
++
++use super::container::SigElement;
++use crate::gfx10::Fields;
++use crate::linked::{self, Numeric};
++use crate::native::{HwStage, LinkedIo};
++use crate::{ShaderError, ir};
++
++/// `SPI_PS_INPUT_ENA`: the position's four channels, the front face.
++const ENA_POSITION: u32 = 0xF00;
++const ENA_FRONT_FACE: u32 = 1 << 12;
++
++fn element(name: &str, index: u32, kind: u8, comp: u8, row: Option<u32>, cols: u8) -> SigElement {
++    SigElement {
++        name: name.into(),
++        index,
++        kind,
++        comp,
++        interp: 0,
++        row,
++        col: 0,
++        cols,
++        usage: 0,
++        half: false,
++    }
++}
++
++/// The position: register 0 in both stages.
++fn position() -> SigElement {
++    element("SV_Position", 0, 3, 9, Some(0), 4)
++}
++
++/// Parameter `param` with channels up to the highest of `mask`.
++fn parameter(row: u8, mask: u8) -> SigElement {
++    let cols = (8 - mask.leading_zeros()) as u8;
++    element("TEXCOORD", u32::from(row) - 1, 0, 9, Some(row.into()), cols)
++}
++
++/// The input and output signatures of the linked program `p` (after the
++/// fetch rewrite) of `stage`.
++pub(super) fn signatures(
++    stage: HwStage,
++    io: &LinkedIo,
++    p: &ir::Program,
++) -> Result<(Vec<SigElement>, Vec<SigElement>), ShaderError> {
++    if stage == HwStage::Ps {
++        let mut inputs = Vec::new();
++        if io.input_ena & ENA_POSITION != 0 {
++            inputs.push(position());
++        }
++        // Attributes that read one parameter share its element.
++        let mut rows: Vec<(u8, u8)> = Vec::new();
++        for i in linked::ps_inputs(p, io)? {
++            match rows.iter_mut().find(|r| r.0 == i.row) {
++                Some(r) => r.1 |= i.mask,
++                None => rows.push((i.row, i.mask)),
++            }
++        }
++        rows.sort_unstable();
++        inputs.extend(rows.into_iter().map(|(row, mask)| parameter(row, mask)));
++        if io.input_ena & ENA_FRONT_FACE != 0 {
++            inputs.push(element("SV_IsFrontFace", 0, 13, 5, None, 1));
++        }
++        let (targets, depth) = linked::ps_outputs(p, io)?;
++        let mut outputs: Vec<SigElement> = targets
++            .into_iter()
++            .map(|n| element("SV_Target", n.into(), 16, 9, Some(n.into()), 4))
++            .collect();
++        if depth {
++            outputs.push(element("SV_Depth", 0, 17, 9, None, 1));
++        }
++        return Ok((inputs, outputs));
++    }
++    // The input elements the code fetches: the channels of each that the
++    // rewrite made entry values.
++    let mut inputs = Vec::new();
++    for (row, e) in io.inputs.iter().enumerate() {
++        let row = row as u8;
++        let fetched = |c: &u8| p.inputs.iter().any(|i| i.0 == ir::Reg::V(linked::attribute_vgpr(row, *c)));
++        let Some(last) = (0..4).filter(fetched).max() else {
++            continue;
++        };
++        // Integers as they are; everything else reaches the program as
++        // floats, converted by the input assembler as the console's typed
++        // load converts.
++        let comp = match linked::vertex_format(e.format) {
++            Some((_, _, Numeric::Uint)) => 5,
++            Some((_, _, Numeric::Sint)) => 4,
++            Some(_) => 9,
++            // (the rewrite fetches from no such element)
++            None => {
++                return Err(ShaderError::Unsupported {
++                    offset: 0,
++                    what: "a vertex fetch no input element describes",
++                });
++            }
++        };
++        inputs.push(element(&e.name, e.index, 0, comp, Some(row.into()), last + 1));
++    }
++    // What `pos1` and up carry (clip and cull distances, the point size,
++    // the target index) is in registers the pipeline's image is not known
++    // to hold.
++    let beyond = p.blocks.iter().flat_map(|b| &b.insts).find(
++        |i| matches!(i.fields, Fields::Exp { target: 13..=15, .. }),
++    );
++    if let Some(inst) = beyond {
++        return Err(ShaderError::Unsupported {
++            offset: inst.machine.offset,
++            what: "a clip, cull or misc vector export of a linked program",
++        });
++    }
++    let mut outputs = vec![position()];
++    let parameters = linked::vs_outputs(p);
++    outputs.extend(parameters.iter().filter(|o| o.1 != 0).map(|o| parameter(o.0.row, o.1)));
++    Ok((inputs, outputs))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::{HostShader, signature, translate};
++    use crate::ShaderError;
++    use crate::dxbc::{Container, FourCC};
++    use crate::native::fixture::{HASH, linked_code, linked_meta};
++    use crate::native::{
++        GraphicsRegs, HwStage, InputElement, InputLayout, LinkedIo, RootType, dumped, linked_container,
++    };
++
++    fn validate(shader: &HostShader) {
++        #[cfg(windows)]
++        if let Ok(mut v) = super::super::validator::Validator::load(
++            super::super::validator::Validator::default_path().as_deref(),
++        ) {
++            v.validate(&mut shader.dxil.clone()).unwrap();
++        }
++        let _ = shader;
++    }
++
++    /// The rows of one of a translation's signatures: name, semantic index,
++    /// register, columns.
++    fn rows(shader: &HostShader, part: FourCC) -> Vec<(String, u32, Option<u32>, u8)> {
++        let c = Container::parse(&shader.dxil).unwrap();
++        let rows = signature(c.part(part).unwrap().data).unwrap();
++        rows.into_iter().map(|e| (e.name, e.index, e.row, e.cols)).collect()
++    }
++
++    fn row(name: &str, index: u32, register: u32, cols: u8) -> (String, u32, Option<u32>, u8) {
++        (name.into(), index, Some(register), cols)
++    }
++
++    /// A vertex program that fetches a position (three floats) and a colour
++    /// (four normalised bytes) and passes on two of the colour's channels,
++    /// and a pixel program that interpolates them and exports them as FP16
++    /// pairs: each stage's signatures follow from its own code, and meet.
++    #[test]
++    fn a_linked_pair_translates_with_signatures_that_meet() {
++        let vertex = [
++            0xBE8A_0400, // s_mov_b64 s[10:11], s[0:1]
++            0x938B_FF0B,
++            0x0008_0000, // s_bfe_u32 s11, s11, 0x80000
++            0xF408_0205,
++            0xFA00_0000, // s_load_dwordx4 s[8:11], s[10:11], 0
++            0x4A00_0002, // v_add_nc_u32 v0, s2, v0
++            0xE03C_2000,
++            0x8002_0100, // buffer_load_dwordx3 v[1:3], v0, s[8:11], 0 idxen
++            0xE9C3_200C,
++            0x8002_0400, // tbuffer_load_format_xyzw v[4:7], ... offset:12 8_8_8_8_UNORM
++            0xF800_08CF,
++            0x0303_0201, // exp pos0, v1, v2, v3, v3 done
++            0xF800_0203,
++            0x0000_0504, // exp param0, v4, v5, off, off
++        ];
++        let element = |name: &str, format, offset| InputElement {
++            name: name.into(),
++            index: 0,
++            format,
++            slot: 0,
++            offset,
++            per_instance: false,
++            step_rate: 0,
++        };
++        let code = linked_code(HASH, &vertex);
++        let meta = linked_meta(&code, &[], HASH);
++        let io = LinkedIo {
++            inputs: vec![element("POSITION", 6, 0), element("COLOR", 28, 12)],
++            rsrc2: 0x14,
++            ..LinkedIo::default()
++        };
++        let vs = translate(&linked_container(HwStage::Vs, &code, &meta, 5, false, &io).unwrap()).unwrap();
++        validate(&vs);
++        assert_eq!(vs.stage, HwStage::Vs);
++        // (of the colour, the two channels the program reads)
++        assert_eq!(rows(&vs, FourCC::ISG1), [row("POSITION", 0, 0, 3), row("COLOR", 0, 1, 2)]);
++        assert_eq!(rows(&vs, FourCC::OSG1), [row("SV_Position", 0, 0, 4), row("TEXCOORD", 0, 1, 2)]);
++        // The fetch is the input assembler's: no buffer is read, no user data.
++        assert!(vs.user_data.is_empty() && vs.root_srvs.is_empty());
++
++        let pixel = [
++            0xBEFC_030A, // s_mov_b32 m0, s10
++            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
++            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
++            0xC80C_0100, // v_interp_p1_f32 v3, v0, attr0.y
++            0xC80D_0101, // v_interp_p2_f32 v3, v1, attr0.y
++            0xF800_1C0F,
++            0x8080_0302, // exp mrt0, v2, v2, v3, v3 done compr vm
++        ];
++        let code = linked_code(HASH, &pixel);
++        let meta = linked_meta(&code, &[], HASH);
++        let io = |input_cntl: &[u32], col_format| LinkedIo {
++            inputs: Vec::new(),
++            input_ena: 2,
++            col_format,
++            input_cntl: input_cntl.to_vec(),
++            rsrc2: 0x14,
++        };
++        let pixel =
++            |io: &LinkedIo| translate(&linked_container(HwStage::Ps, &code, &meta, 3, true, io).unwrap());
++        let ps = pixel(&io(&[0], 4)).unwrap();
++        validate(&ps);
++        assert_eq!(ps.stage, HwStage::Ps);
++        assert_eq!(rows(&ps, FourCC::ISG1), [row("TEXCOORD", 0, 1, 2)]);
++        assert_eq!(rows(&ps, FourCC::OSG1), [row("SV_Target", 0, 0, 4)]);
++        // Attribute 0 may read another parameter: its input control says.
++        let second = pixel(&io(&[1], 4)).unwrap();
++        validate(&second);
++        assert_eq!(rows(&second, FourCC::ISG1), [row("TEXCOORD", 1, 2, 2)]);
++        // A target the registers switch off has no output.
++        let off = pixel(&io(&[0], 0)).unwrap();
++        validate(&off);
++        assert!(rows(&off, FourCC::OSG1).is_empty());
++
++        // What cannot be derived is refused by name.
++        let what = |r: Result<HostShader, ShaderError>| match r {
++            Err(ShaderError::Unsupported { what, .. }) => what,
++            other => panic!("{other:?}"),
++        };
++        assert_eq!(what(pixel(&io(&[], 4))), "an interpolated attribute past the pixel input controls");
++        assert_eq!(what(pixel(&io(&[0x400], 4))), "an interpolation of a flat-shaded attribute");
++        assert_eq!(
++            what(pixel(&io(&[0], 9))),
++            "a colour export of a linked program that is not FP16 pairs"
++        );
++    }
++
++    /// Description `d` of a run's dump as containers of ours: its vertex
++    /// program, and its pixel program if it has one.
++    fn containers(d: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
++        let regs = GraphicsRegs::parse(&dumped::block(d, 1)?).ok()?;
++        let layout = InputLayout::parse(&dumped::block(d, 3)?).ok()?;
++        let (code, meta) = (dumped::block(d, 9)?, dumped::block(d, 11)?);
++        let vs = linked_container(HwStage::Vs, &code, &meta, regs.vs_rsrc1, false, &regs.vertex_io(&layout));
++        let ps = dumped::block(d, 5).zip(dumped::block(d, 7)).map(|(code, meta)| {
++            let io = regs.pixel_io();
++            linked_container(HwStage::Ps, &code, &meta, regs.ps_rsrc1, regs.ps_wave64(), &io)
++                .unwrap_or_else(|e| panic!("{d}: {e}"))
++        });
++        Some((vs.unwrap_or_else(|e| panic!("{d}: {e}")), ps))
++    }
++
++    /// The first description a run dumped (`.agente/pso-dump`): both of its
++    /// programs translate, and the validator takes them.
++    #[test]
++    fn the_first_dumped_description_translates_and_validates() {
++        let Some((vs, Some(ps))) = containers("00001") else {
++            return;
++        };
++        let vs = translate(&vs).unwrap();
++        validate(&vs);
++        // Its layout's three elements, all fetched; two parameters.
++        assert_eq!(
++            rows(&vs, FourCC::ISG1),
++            [row("POSITION", 0, 0, 3), row("COLOR", 0, 1, 4), row("TEXCOORD", 0, 2, 2)]
++        );
++        assert_eq!(
++            rows(&vs, FourCC::OSG1),
++            [row("SV_Position", 0, 0, 4), row("TEXCOORD", 0, 1, 4), row("TEXCOORD", 1, 2, 2)]
++        );
++        let ps = translate(&ps).unwrap();
++        validate(&ps);
++        assert_eq!(rows(&ps, FourCC::ISG1), [row("TEXCOORD", 0, 1, 4), row("TEXCOORD", 1, 2, 2)]);
++        assert_eq!(rows(&ps, FourCC::OSG1), [row("SV_Target", 0, 0, 4)]);
++        // Both read the title's one descriptor table, in user-data dword 8.
++        for shader in [&vs, &ps] {
++            let user: Vec<_> = shader.user_data.iter().map(|u| (u.index, u.slot, u.root)).collect();
++            assert_eq!(user, [(8, 0, RootType::Table)]);
++        }
++    }
++
++    /// Every description dumped: each program translates into DXIL the
++    /// validator takes, or is refused as something not supported (never as
++    /// malformed), and what a pixel program reads its vertex program writes.
++    #[test]
++    fn dumped_descriptions_translate_or_are_refused_by_name() {
++        let mut refused = Vec::new();
++        let mut translated = 0;
++        for d in dumped::descriptions() {
++            let Some((vs, ps)) = containers(&d) else {
++                continue;
++            };
++            let mut done = |stage: &str, container: &[u8]| match translate(container) {
++                Ok(shader) => {
++                    validate(&shader);
++                    translated += 1;
++                    Some(shader)
++                }
++                Err(ShaderError::Unsupported { what, .. }) => {
++                    refused.push(format!("{d} {stage}: {what}"));
++                    None
++                }
++                Err(e) => panic!("{d} {stage}: {e}"),
++            };
++            let vs = done("vertex", &vs);
++            let ps = ps.and_then(|ps| done("pixel", &ps));
++            if let (Some(vs), Some(ps)) = (vs, ps) {
++                let written = rows(&vs, FourCC::OSG1);
++                // (system values without a register are the rasterizer's)
++                for (name, index, register, cols) in rows(&ps, FourCC::ISG1) {
++                    if register.is_none() {
++                        continue;
++                    }
++                    let from = written.iter().find(|w| w.0 == name && w.1 == index);
++                    assert!(
++                        from.is_some_and(|w| w.2 == register && w.3 >= cols),
++                        "{d}: {name}{index} in {register:?}, {cols} wide, of {written:?}"
++                    );
++                }
++            }
++        }
++        // Of the 29 programs of the 15 vertex plus pixel descriptions seen,
++        // one is refused: a pixel program that reads the fixed-point
++        // position (`SPI_PS_INPUT_ENA` bit 15), which the lowering has not.
++        assert!(refused.len() <= 1, "{translated} translated, refused: {refused:#?}");
++    }
++
++    /// Every compute description of device method 0x218 dumped: its
++    /// program translates into DXIL the validator takes, or is refused as
++    /// something not supported (never as malformed).
++    #[test]
++    fn dumped_compute_descriptions_translate_or_are_refused_by_name() {
++        let mut refused = Vec::new();
++        let mut translated = 0;
++        for d in dumped::descriptions_of("218") {
++            let Some(container) = dumped::compute(&d) else {
++                continue;
++            };
++            let container = container.unwrap_or_else(|e| panic!("{d}: {e}"));
++            match translate(&container) {
++                Ok(shader) => {
++                    validate(&shader);
++                    translated += 1;
++                }
++                Err(ShaderError::Unsupported { what, .. }) => refused.push(format!("{d}: {what}")),
++                Err(e) => panic!("{d}: {e}"),
++            }
++        }
++        eprintln!("compute descriptions: {translated} translated, refused: {refused:#?}");
++        assert!(refused.len() <= translated, "{translated} translated, refused: {refused:#?}");
++    }
++}
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 07a56c88..c6d4cd50 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -2244,7 +2244,7 @@ impl<'a> Lower<'a> {
+         };
+         let c = self.cur;
+         let mut off = self.s.m.i32(a.offset);
+-        if let Some(d) = a.dynamic {
++        for d in [a.dynamic, a.dynamic2].into_iter().flatten() {
+             let d = self.i32_of(d)?;
+             off = self.s.m.bin(c, Bin::Add, off, d);
+         }
+@@ -7361,6 +7361,9 @@ impl<'a> Lower<'a> {
+             Some("x16") => 16,
+             _ => return Err("a scalar load from the code"),
+         };
++        if a.dynamic2.is_some() {
++            return Err("a scalar load from the code with two computed terms");
++        }
+         let c = self.cur;
+         let mut addr = self.s.m.i32(a.offset);
+         if let Some(value) = a.dynamic {
+@@ -7806,6 +7809,10 @@ impl<'a> Lower<'a> {
+                     Some(v) => Some(self.i32_of(v)?),
+                     None => None,
+                 };
++                if let (Some(v), Some(d)) = (address.dynamic2, x) {
++                    let v = self.i32_of(v)?;
++                    x = Some(self.s.m.bin(self.cur, Bin::Add, d, v));
++                }
+                 if let Some(bias) = self.root_bias(address.param) {
+                     x = Some(match x {
+                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
+@@ -12800,7 +12807,17 @@ impl<'a> Lower<'a> {
+             .exports
+             .get(&(b, i))
+             .ok_or("an export I/O raising did not see")?;
+-        if e.compressed {
++        // Two 16-bit values per dword: only a linked pixel program's colours
++        // to a target its registers say takes 16-bit floats (FP16_ABGR), each
++        // channel a half of its dword's low or high 16 bits. (A container's
++        // program is patched to export whole dwords.)
++        let fp16_pairs = e.compressed
++            && matches!(
++                (&self.x.native.io, e.target),
++                (StageIo::Linked(l), Target::Color(n))
++                    if matches!(l.col_format >> (4 * n) & 0xF, 0 | crate::linked::COL_FP16)
++            );
++        if e.compressed && !fp16_pairs {
+             return Err("a compressed export");
+         }
+         let guard = self.guard(b, i)?;
+@@ -12932,7 +12949,8 @@ impl<'a> Lower<'a> {
+                 Target::Primitive => return Err("a primitive export"),
+             };
+             if let Some((id, col)) = found {
+-                stores.push((id, col, value, None));
++                // (channel 2k in the low half of dword k, 2k + 1 in the high)
++                stores.push((id, col, value, fp16_pairs.then_some(ch % 2 == 1)));
+             }
+         }
+         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index ebc78cb4..489cfe76 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -90,6 +90,7 @@ mod diff_tests;
+ mod intersect_tests;
+ #[cfg(all(windows, any(test, feature = "host")))]
+ pub mod host;
++mod linked;
+ mod lower;
+ mod own_bits;
+ #[cfg(all(test, windows))]
+@@ -738,8 +739,12 @@ fn emit_program(
+         }
+     };
+     let pixel = native.stage == HwStage::Ps;
+-    let mut inputs = sig(FourCC::ISG1)?;
+-    let mut outputs = sig(FourCC::OSG1)?;
++    // A linked program has no container: its signatures follow from its
++    // code and the pipeline's state.
++    let (mut inputs, mut outputs) = match &native.io {
++        crate::native::StageIo::Linked(l) => linked::signatures(native.stage, l, p)?,
++        _ => (sig(FourCC::ISG1)?, sig(FourCC::OSG1)?),
++    };
+     // Interpolation as DXC declares it by default; pixel inputs that are
+     // read get the mode their barycentrics say.
+     let interpolated = if pixel { &mut inputs } else { &mut outputs };
+diff --git a/crates/victory-shader/src/io.rs b/crates/victory-shader/src/io.rs
+index ba53eb05..76bdf298 100644
+--- a/crates/victory-shader/src/io.rs
++++ b/crates/victory-shader/src/io.rs
+@@ -196,7 +196,43 @@ pub struct Io {
+ /// stages whose stage data is not read and on constructs not covered yet.
+ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
++    // A linked program has no stage data: what it would list is derived
++    // from the code (`crate::linked`).
++    let linked = match (&native.io, native.stage) {
++        (StageIo::Linked(l), HwStage::Ps) => Some((crate::linked::ps_inputs(p, l)?, Vec::new())),
++        (StageIo::Linked(_), HwStage::Vs) => {
++            let outputs: Vec<crate::native::VsOutput> =
++                crate::linked::vs_outputs(p).into_iter().map(|o| o.0).collect();
++            Some((Vec::new(), outputs))
++        }
++        _ => None,
++    };
+     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
++        (StageIo::Linked(l), HwStage::Ps) => {
++            let loaded = ps_vgprs(l.input_ena)
++                .into_iter()
++                .map(|(r, i)| (Reg::V(r), i))
++                .collect();
++            let (inputs, _) = linked.as_ref().expect("derived above");
++            (loaded, &inputs[..], &[][..])
++        }
++        // The vertex id is in v0 as for any hardware vertex shader; the
++        // attributes are where the fetch rewrite put them.
++        (StageIo::Linked(l), HwStage::Vs) => {
++            let mut loaded = vec![
++                (Reg::V(0), Input::VertexId),
++                (Reg::V(2), Input::PrimitiveId),
++                (Reg::V(3), Input::InstanceId),
++            ];
++            for row in 0..l.inputs.len() as u8 {
++                for channel in 0..4 {
++                    let input = Input::Attribute { row, channel };
++                    loaded.push((Reg::V(crate::linked::attribute_vgpr(row, channel)), input));
++                }
++            }
++            let (_, outputs) = linked.as_ref().expect("derived above");
++            (loaded, &[][..], &outputs[..])
++        }
+         (
+             StageIo::Ps {
+                 inputs, input_addr, ..
+diff --git a/crates/victory-shader/src/lib.rs b/crates/victory-shader/src/lib.rs
+index 8a10c82e..5d95cccf 100644
+--- a/crates/victory-shader/src/lib.rs
++++ b/crates/victory-shader/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod emit;
+ pub mod gfx10;
+ pub mod io;
+ pub mod ir;
++pub mod linked;
+ pub mod native;
+ pub mod resource;
+ pub mod spill;
+@@ -31,7 +32,8 @@ pub const TRANSLATOR_VERSION: u32 = 3;
+ pub use dxbc::{Container, FourCC, Part};
+ pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+ pub use native::{
+-    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
++    GraphicsRegs, HwStage, InputLayout, NativeProgram, ResourceType, RootParam, RootType,
++    UsedResource, linked_program, native_programs,
+ };
+ 
+ #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+diff --git a/crates/victory-shader/src/linked.rs b/crates/victory-shader/src/linked.rs
+new file mode 100644
+index 00000000..a44d21af
+--- /dev/null
++++ b/crates/victory-shader/src/linked.rs
+@@ -0,0 +1,864 @@
++//! Linked programs: what device method 0x1c8 gets
++//! ([`crate::native::linked_program`]). They are the code as the hardware
++//! runs it, and come without a container: no signatures, no stage data. What
++//! those would say is derived here, from the code and from the pipeline
++//! state the title passes beside it ([`LinkedIo`]).
++//!
++//! **Vertex inputs.** The vertex fetch is inlined. `s[0:1]` is the address
++//! of a table of vertex buffer descriptors, 16 bytes a slot (the code masks
++//! `s1` to its low 8 bits); a slot's descriptor is loaded with
++//! `s_load_dwordx4`, and each attribute with a buffer load indexed by
++//! `v0 + s2` (the vertex index plus the draw's base vertex) at the
++//! attribute's byte offset: whole dwords (`buffer_load_dwordx<n>`) for
++//! 32-bit formats, `tbuffer_load_format_*` with the format otherwise. Each
++//! such load is one element of the pipeline's input layout, by slot and
++//! offset. [`fetch`] rewrites them away: what a load wrote becomes the entry
++//! value of a VGPR of its own ([`attribute_vgpr`]), which is how a
++//! container's vertex program gets its attributes, so that the host's input
++//! assembler does the fetch with the title's own layout and nothing later
++//! needs to know. Whatever does not fit that picture is refused.
++//!
++//! **The link.** Stages meet by number: the pixel stage's attribute k reads
++//! the vertex program's `exp param<n>`, n the offset in
++//! `SPI_PS_INPUT_CNTL_<k>`. Both stages name parameter n `TEXCOORD<n>` in
++//! register n + 1, after the position in register 0, so that each stage's
++//! signature follows from its own code.
++//! shortcut: every parameter is declared a float. A parameter that carries
++//! integers keeps its bits only where the host moves a constant float input
++//! unchanged.
++//!
++//! **Pixel outputs.** `exp mrt<n>` is render target n. The exports are
++//! specialised to the targets' formats (`SPI_SHADER_COL_FORMAT`); the one
++//! form taken is two 16-bit floats per dword (`compr`, FP16_ABGR).
++
++use std::collections::{HashMap, HashSet};
++
++use crate::ShaderError;
++use crate::gfx10::{Fields, NULL, Operand};
++use crate::ir::{Program, Reg, Value};
++use crate::native::{HwStage, LinkedIo, NativeProgram, PsInput, StageIo, Usage, VsOutput};
++
++/// The first VGPR that stands for an attribute channel once [`fetch`] has
++/// run: no linked program seen uses half as many registers.
++const ATTRIBUTE_VGPRS: u8 = 128;
++
++/// `SPI_PS_INPUT_CNTL`: the parameter read, and flat shading.
++const CNTL_OFFSET: u32 = 0x1F;
++const CNTL_FLAT: u32 = 1 << 10;
++
++/// `SPI_SHADER_COL_FORMAT` of a target the program exports two 16-bit
++/// floats per dword to.
++pub(crate) const COL_FP16: u32 = 4;
++
++/// The VGPR whose entry value is channel `channel` of input element `row`
++/// after [`fetch`].
++pub(crate) fn attribute_vgpr(row: u8, channel: u8) -> u8 {
++    ATTRIBUTE_VGPRS + 4 * row + channel
++}
++
++/// The signature register of vertex parameter `param` (`exp param<n>`):
++/// after the position's.
++pub(crate) fn param_row(param: u8) -> u8 {
++    param + 1
++}
++
++/// How the channels of a vertex format convert.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Numeric {
++    Unorm,
++    Snorm,
++    Uint,
++    Sint,
++    Float,
++}
++
++/// A vertex element's DXGI format: its channels' bits, their count and how
++/// they convert. Only formats of equal channels in memory order: the code
++/// may fetch any run of them on its own (the title's fetches one byte of a
++/// colour as `8_UNORM`).
++pub(crate) fn vertex_format(format: u32) -> Option<(u8, u8, Numeric)> {
++    use Numeric::*;
++    Some(match format {
++        2 => (32, 4, Float),
++        3 => (32, 4, Uint),
++        4 => (32, 4, Sint),
++        6 => (32, 3, Float),
++        7 => (32, 3, Uint),
++        8 => (32, 3, Sint),
++        10 => (16, 4, Float),
++        11 => (16, 4, Unorm),
++        12 => (16, 4, Uint),
++        13 => (16, 4, Snorm),
++        14 => (16, 4, Sint),
++        16 => (32, 2, Float),
++        17 => (32, 2, Uint),
++        18 => (32, 2, Sint),
++        28 => (8, 4, Unorm),
++        30 => (8, 4, Uint),
++        31 => (8, 4, Snorm),
++        32 => (8, 4, Sint),
++        34 => (16, 2, Float),
++        35 => (16, 2, Unorm),
++        36 => (16, 2, Uint),
++        37 => (16, 2, Snorm),
++        38 => (16, 2, Sint),
++        41 => (32, 1, Float),
++        42 => (32, 1, Uint),
++        43 => (32, 1, Sint),
++        49 => (8, 2, Unorm),
++        50 => (8, 2, Uint),
++        51 => (8, 2, Snorm),
++        52 => (8, 2, Sint),
++        54 => (16, 1, Float),
++        56 => (16, 1, Unorm),
++        57 => (16, 1, Uint),
++        58 => (16, 1, Snorm),
++        59 => (16, 1, Sint),
++        61 => (8, 1, Unorm),
++        62 => (8, 1, Uint),
++        63 => (8, 1, Snorm),
++        64 => (8, 1, Sint),
++        _ => return None,
++    })
++}
++
++/// The GFX10 buffer format a typed load names, as [`vertex_format`] gives a
++/// DXGI one: families `8`, `16`, `8_8`, `32`, `16_16`, then from 56
++/// `8_8_8_8`, `32_32`, `16_16_16_16`, `32_32_32`, `32_32_32_32`, each with
++/// unorm, snorm, uscaled, sscaled, uint, sint, float as far as it has them
++/// (the 32-bit ones: uint, sint, float). None for the scaled forms, which no
++/// input element has, and for the families of mixed channels.
++fn buffer_format(format: u8) -> Option<(u8, u8, Numeric)> {
++    use Numeric::*;
++    const NARROW: [Option<Numeric>; 7] =
++        [Some(Unorm), Some(Snorm), None, None, Some(Uint), Some(Sint), Some(Float)];
++    const WIDE: [Option<Numeric>; 3] = [Some(Uint), Some(Sint), Some(Float)];
++    let (first, bits, channels) = match format {
++        1..=6 => (1, 8, 1),
++        7..=13 => (7, 16, 1),
++        14..=19 => (14, 8, 2),
++        20..=22 => (20, 32, 1),
++        23..=29 => (23, 16, 2),
++        56..=61 => (56, 8, 4),
++        62..=64 => (62, 32, 2),
++        65..=71 => (65, 16, 4),
++        72..=74 => (72, 32, 3),
++        75..=77 => (75, 32, 4),
++        _ => return None,
++    };
++    let k = usize::from(format - first);
++    let numeric = if bits == 32 { WIDE[k] } else { NARROW[k] };
++    Some((bits, channels, numeric?))
++}
++
++fn unsupported(offset: usize, what: &'static str) -> ShaderError {
++    ShaderError::Unsupported { offset, what }
++}
++
++/// Rewrites the inlined vertex fetch of a linked vertex program (see the
++/// module): the channels each fetch loads become entry values of
++/// [`attribute_vgpr`]s, and the loads go, with the code that only served
++/// them (the table's address, the descriptor loads, the index). Returns how
++/// many loads it replaced; nothing changes for any other program.
++///
++/// Fails when the program reads the vertex buffer table in a way that is no
++/// such fetch, or fetches what the input layout does not describe: what is
++/// left would otherwise read memory the host has no view of.
++pub fn fetch(p: &mut Program, native: &NativeProgram) -> Result<usize, ShaderError> {
++    let StageIo::Linked(io) = &native.io else {
++        return Ok(0);
++    };
++    if native.stage != HwStage::Vs {
++        return Ok(0);
++    }
++    let entry = |reg: Reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
++    let (Some(low), Some(high)) = (entry(Reg::S(0)), entry(Reg::S(1))) else {
++        // The table's address is never read: a program without vertex input.
++        return Ok(0);
++    };
++    let scalar = |inst: &crate::ir::Inst, op: &Operand| match *op {
++        Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
++        _ => None,
++    };
++
++    // The table's address: `s0` and its copies, `s1` masked to 8 bits and
++    // its copies. `forming`: what only makes the address or the index.
++    let mut lows = vec![low];
++    let mut raw_highs = vec![high];
++    let mut highs: Vec<Value> = Vec::new();
++    let mut forming: Vec<(usize, usize)> = Vec::new();
++    loop {
++        let mut changed = false;
++        for (b, block) in p.blocks.iter().enumerate() {
++            for (i, inst) in block.insts.iter().enumerate() {
++                let Fields::Sop {
++                    dst: Some(Operand::Scalar { code: d, .. }),
++                    src,
++                    ..
++                } = &inst.fields
++                else {
++                    continue;
++                };
++                let mut found = false;
++                match (inst.name(), &src[..]) {
++                    ("s_mov_b32" | "s_mov_b64", [Operand::Scalar { code: s, .. }]) if *s != NULL => {
++                        for &(reg, out) in &inst.writes {
++                            let Reg::S(c) = reg else { continue };
++                            let Some(from) = c.checked_sub(*d).and_then(|k| inst.read(Reg::S(s + k))) else {
++                                continue;
++                            };
++                            for set in [&mut lows, &mut raw_highs, &mut highs] {
++                                if set.contains(&from) && !set.contains(&out) {
++                                    set.push(out);
++                                    found = true;
++                                }
++                            }
++                        }
++                    }
++                    ("s_bfe_u32", [x, Operand::Literal(0x0008_0000)])
++                    | ("s_and_b32", [x, Operand::Literal(0xff)] | [Operand::Literal(0xff), x]) => {
++                        if let (Some(from), Some(out)) = (scalar(inst, x), inst.write(Reg::S(*d)))
++                            && raw_highs.contains(&from)
++                            && !highs.contains(&out)
++                        {
++                            highs.push(out);
++                            found = true;
++                        }
++                    }
++                    _ => {}
++                }
++                if found {
++                    if !forming.contains(&(b, i)) {
++                        forming.push((b, i));
++                    }
++                    changed = true;
++                }
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++
++    // The descriptor loads: each dword they write, as (load, slot, dword).
++    let mut descriptors: HashMap<Value, ((usize, usize), u32, u8)> = HashMap::new();
++    let mut loads: Vec<(usize, usize)> = Vec::new();
++    for (b, block) in p.blocks.iter().enumerate() {
++        for (i, inst) in block.insts.iter().enumerate() {
++            let Fields::Smem {
++                data,
++                base: Operand::Scalar { code: base, .. },
++                offset,
++                soffset,
++                ..
++            } = inst.fields
++            else {
++                continue;
++            };
++            let through = inst.read(Reg::S(base)).is_some_and(|v| lows.contains(&v))
++                && inst.read(Reg::S(base + 1)).is_some_and(|v| highs.contains(&v));
++            if !through {
++                continue;
++            }
++            let at = inst.machine.offset;
++            let (Some(Operand::Scalar { code: first, dwords: 4 }), "s_load_dwordx4") = (data, inst.name()) else {
++                return Err(unsupported(at, "a load from the vertex buffer table that is no descriptor's"));
++            };
++            let plain = matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
++            if !plain || offset < 0 || offset % 16 != 0 {
++                return Err(unsupported(at, "a vertex buffer slot the code computes"));
++            }
++            for k in 0..4 {
++                let v = inst.write(Reg::S(first + k)).ok_or(unsupported(at, "a vertex buffer descriptor"))?;
++                descriptors.insert(v, ((b, i), offset as u32 / 16, k));
++            }
++            loads.push((b, i));
++        }
++    }
++    if loads.is_empty() {
++        return Ok(0);
++    }
++    if p.vgprs > u16::from(ATTRIBUTE_VGPRS) {
++        return Err(unsupported(0, "a linked vertex program with more than 128 VGPRs"));
++    }
++
++    // The vertex index: `v0 + s2`, both as on entry.
++    let index_parts = (entry(Reg::V(0)), entry(Reg::S(2)));
++    let mut indices: HashMap<Value, (usize, usize)> = HashMap::new();
++    if let (Some(vertex), Some(base)) = index_parts {
++        for (b, block) in p.blocks.iter().enumerate() {
++            for (i, inst) in block.insts.iter().enumerate() {
++                let Fields::Valu(v) = &inst.fields else {
++                    continue;
++                };
++                let (Some(Operand::Vector { reg, .. }), [x, y]) = (v.dst, &v.src[..]) else {
++                    continue;
++                };
++                if inst.name() != "v_add_nc_u32" || v.sdwa.is_some() || v.dpp.is_some() {
++                    continue;
++                }
++                let read = |op: &Operand| match *op {
++                    Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
++                    ref s => scalar(inst, s),
++                };
++                let sum = [read(x), read(y)];
++                if (sum == [Some(vertex), Some(base)] || sum == [Some(base), Some(vertex)])
++                    && let Some(out) = inst.write(Reg::V(reg))
++                {
++                    indices.insert(out, (b, i));
++                }
++            }
++        }
++    }
++
++    let mut next = p
++        .inputs
++        .iter()
++        .map(|i| i.1)
++        .chain(p.blocks.iter().flat_map(|b| {
++            b.phis
++                .iter()
++                .map(|phi| phi.value)
++                .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)))
++        }))
++        .map(|v| v.0 + 1)
++        .max()
++        .unwrap_or(0);
++    let mut inputs = p.inputs.clone();
++    let mut replaced: HashMap<Value, Value> = HashMap::new();
++    let mut fetches: Vec<(usize, usize)> = Vec::new();
++    for (b, block) in p.blocks.iter().enumerate() {
++        for (i, inst) in block.insts.iter().enumerate() {
++            let Fields::Buffer {
++                data,
++                addr,
++                rsrc: Operand::Scalar { code: rsrc, .. },
++                soffset,
++                offset,
++                offen,
++                idxen,
++                format,
++                lds,
++                tfe,
++                ..
++            } = inst.fields
++            else {
++                continue;
++            };
++            let words: Vec<_> = (0..4)
++                .map(|k| inst.read(Reg::S(rsrc + k)).and_then(|v| descriptors.get(&v)))
++                .collect();
++            if words.iter().all(Option::is_none) {
++                continue;
++            }
++            let at = inst.machine.offset;
++            let fail = |what| Err(unsupported(at, what));
++            let slot = match words[..] {
++                [Some(&(load, slot, 0)), Some(&(l1, _, 1)), Some(&(l2, _, 2)), Some(&(l3, _, 3))]
++                    if [l1, l2, l3] == [load; 3] =>
++                {
++                    slot
++                }
++                _ => return fail("a vertex buffer descriptor the code puts together"),
++            };
++            if b != 0 {
++                return fail("a vertex fetch outside the entry block");
++            }
++            let (Some(Operand::Vector { reg, .. }), Operand::Vector { reg: index, .. }) = (data, addr) else {
++                return fail("a vertex fetch of this kind");
++            };
++            let plain = matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
++            let by_vertex = idxen
++                && !offen
++                && plain
++                && inst.read(Reg::V(index)).is_some_and(|v| indices.contains_key(&v));
++            if !by_vertex || lds || tfe {
++                return fail("a vertex fetch that is not indexed by the vertex");
++            }
++            let count: u8 = match (inst.name(), format) {
++                ("buffer_load_dword", None) => 1,
++                ("buffer_load_dwordx2", None) => 2,
++                ("buffer_load_dwordx3", None) => 3,
++                ("buffer_load_dwordx4", None) => 4,
++                ("tbuffer_load_format_x", Some(_)) => 1,
++                ("tbuffer_load_format_xy", Some(_)) => 2,
++                ("tbuffer_load_format_xyz", Some(_)) => 3,
++                ("tbuffer_load_format_xyzw", Some(_)) => 4,
++                _ => return fail("a vertex fetch of this kind"),
++            };
++            // What each loaded channel is: whole dwords as they are, or the
++            // format's channels converted its way.
++            let (bits, numeric) = match format {
++                None => (32, None),
++                Some(f) => match buffer_format(f) {
++                    // (past the format's channels the hardware loads 0 and 1)
++                    Some((bits, channels, numeric)) if count <= channels => (bits, Some(numeric)),
++                    Some(_) => return fail("a vertex fetch of more channels than its format has"),
++                    None => return fail("a vertex fetch in a format of scaled or unequal channels"),
++                },
++            };
++            for k in 0..count {
++                let Some(out) = inst.write(Reg::V(reg + k)) else {
++                    return fail("a vertex fetch of this kind");
++                };
++                // The element channel at this channel's bytes. A load need
++                // not be an element's own: the code fetches one channel of
++                // an element, or two adjacent elements at once.
++                let byte = u32::from(offset) + u32::from(k) * u32::from(bits / 8);
++                let covering = io.inputs.iter().enumerate().find_map(|(row, e)| {
++                    let (width, channels, converts) = vertex_format(e.format)?;
++                    let at = byte.checked_sub(e.offset).filter(|_| e.slot == slot)?;
++                    let step = u32::from(width / 8);
++                    (at < step * u32::from(channels)).then_some((row, e, at, step, width, converts))
++                });
++                let Some((row, element, at, step, width, converts)) = covering else {
++                    return fail("a vertex fetch no input element describes");
++                };
++                if width != bits || at % step != 0 || numeric.is_some_and(|n| n != converts) {
++                    return fail("a vertex fetch in another format than its input element's");
++                }
++                if element.per_instance {
++                    return fail("a per-instance element fetched by the vertex");
++                }
++                let home = Reg::V(attribute_vgpr(row as u8, (at / step) as u8));
++                let value = match inputs.iter().find(|e| e.0 == home) {
++                    Some(e) => e.1,
++                    None => {
++                        let value = Value(next);
++                        next += 1;
++                        inputs.push((home, value));
++                        value
++                    }
++                };
++                replaced.insert(out, value);
++            }
++            fetches.push((b, i));
++        }
++    }
++    // A descriptor is only what a fetch reads through.
++    for (b, block) in p.blocks.iter().enumerate() {
++        let phi = block.phis.iter().flat_map(|phi| &phi.args).any(|a| descriptors.contains_key(a));
++        let read = block.insts.iter().enumerate().find(|(i, inst)| {
++            !fetches.contains(&(b, *i)) && inst.reads.iter().any(|r| descriptors.contains_key(&r.1))
++        });
++        if phi || read.is_some() {
++            let at = read.map_or(block.offset, |(_, inst)| inst.machine.offset);
++            return Err(unsupported(at, "a vertex buffer descriptor read as data"));
++        }
++    }
++
++    p.inputs = inputs;
++    for block in &mut p.blocks {
++        let renamed = |v: &mut Value| {
++            if let Some(&to) = replaced.get(v) {
++                *v = to;
++            }
++        };
++        for phi in &mut block.phis {
++            phi.args.iter_mut().for_each(renamed);
++        }
++        for inst in &mut block.insts {
++            inst.reads.iter_mut().for_each(|r| renamed(&mut r.1));
++        }
++    }
++    // The fetches and their descriptor loads go, then what only formed the
++    // table's address and the index, once nothing reads it.
++    let mut drop: Vec<(usize, usize)> = fetches.iter().chain(&loads).copied().collect();
++    forming.extend(indices.values().copied());
++    let read_by_others = |p: &Program, drop: &[(usize, usize)]| {
++        let mut used = HashSet::new();
++        for (b, block) in p.blocks.iter().enumerate() {
++            used.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
++            for (i, inst) in block.insts.iter().enumerate() {
++                if !drop.contains(&(b, i)) {
++                    used.extend(inst.reads.iter().map(|r| r.1));
++                }
++            }
++        }
++        used
++    };
++    loop {
++        let used = read_by_others(p, &drop);
++        let before = drop.len();
++        for &site in &forming {
++            let inst = &p.blocks[site.0].insts[site.1];
++            if !drop.contains(&site) && inst.writes.iter().all(|w| !used.contains(&w.1)) {
++                drop.push(site);
++            }
++        }
++        if drop.len() == before {
++            break;
++        }
++    }
++    for (b, block) in p.blocks.iter_mut().enumerate() {
++        let mut i = 0;
++        block.insts.retain(|_| {
++            i += 1;
++            !drop.contains(&(b, i - 1))
++        });
++    }
++    // The table's address and the base vertex are no inputs once nothing
++    // reads them, nor are the VGPRs only the fetch read: the vertex index,
++    // and what the loads' registers held before (an input nobody reads
++    // would still be declared: `SV_VertexID`, `SV_InstanceID`).
++    let used = read_by_others(p, &[]);
++    p.inputs
++        .retain(|&(reg, v)| !matches!(reg, Reg::S(0..=2) | Reg::V(_)) || used.contains(&v));
++    Ok(fetches.len())
++}
++
++/// Every export of `p`: its instruction's offset, target, and the channels
++/// it enables.
++fn exports(p: &Program) -> impl Iterator<Item = (usize, u8, u8, bool)> + '_ {
++    p.blocks.iter().flat_map(|b| &b.insts).filter_map(|inst| match &inst.fields {
++        Fields::Exp { target, src, compr, .. } => {
++            let mask = (0..4).fold(0, |m, c| m | u8::from(src[c].is_some()) << c);
++            Some((inst.machine.offset, *target, mask, *compr))
++        }
++        _ => None,
++    })
++}
++
++/// A linked vertex program's parameters, as stage data would list them:
++/// one entry per `exp param<n>`, in its register ([`param_row`]), with the
++/// channels some export of it enables.
++pub(crate) fn vs_outputs(p: &Program) -> Vec<(VsOutput, u8)> {
++    let mut out: Vec<(VsOutput, u8)> = Vec::new();
++    for (_, target, mask, _) in exports(p) {
++        let Some(param) = target.checked_sub(32).filter(|n| *n < 32) else {
++            continue;
++        };
++        match out.iter_mut().find(|o| o.0.param == param) {
++            Some(o) => o.1 |= mask,
++            None => out.push((
++                VsOutput {
++                    usage: Usage::Generic,
++                    row: param_row(param),
++                    param,
++                    fp16: false,
++                    pack2: false,
++                },
++                mask,
++            )),
++        }
++    }
++    out.sort_by_key(|o| o.0.param);
++    out
++}
++
++/// The attributes `p` interpolates: (offset of the instruction, attribute,
++/// channel, whether it reads one vertex's value).
++fn attribute_reads(p: &Program) -> impl Iterator<Item = (usize, u8, u8, bool)> + '_ {
++    p.blocks.iter().flat_map(|b| &b.insts).filter_map(|inst| {
++        let attr = match &inst.fields {
++            Fields::Vintrp { attr, .. } => *attr,
++            Fields::Valu(v) if inst.name().starts_with("v_interp_") => *v.src.first()?,
++            _ => return None,
++        };
++        let Operand::Attr { index, chan, .. } = attr else {
++            return None;
++        };
++        Some((inst.machine.offset, index, chan, inst.name() == "v_interp_mov_f32"))
++    })
++}
++
++/// A linked pixel program's inputs, as stage data would list them: one
++/// entry per attribute the code reads, in the register of the vertex
++/// parameter its input control names, with the channels read.
++///
++/// Fails for an attribute whose control the hardware treats specially (a
++/// default value, a point sprite coordinate, 16-bit values: nothing in the
++/// code tells them from a plain one), and for a flat one the code
++/// interpolates.
++pub(crate) fn ps_inputs(p: &Program, io: &LinkedIo) -> Result<Vec<PsInput>, ShaderError> {
++    let mut out: Vec<PsInput> = Vec::new();
++    for (at, attr, chan, vertex) in attribute_reads(p) {
++        let Some(&cntl) = io.input_cntl.get(usize::from(attr)) else {
++            return Err(unsupported(at, "an interpolated attribute past the pixel input controls"));
++        };
++        if cntl & !(CNTL_OFFSET | CNTL_FLAT) != 0 {
++            return Err(unsupported(
++                at,
++                "an attribute whose input control asks for a default, a sprite coordinate or 16-bit values",
++            ));
++        }
++        let flat = cntl & CNTL_FLAT != 0;
++        if flat && !vertex {
++            // The hardware gives such an interpolation the provoking
++            // vertex's value; here it would come out interpolated.
++            return Err(unsupported(at, "an interpolation of a flat-shaded attribute"));
++        }
++        let row = param_row((cntl & CNTL_OFFSET) as u8);
++        match out.iter_mut().find(|i| i.attr == attr) {
++            Some(i) => i.mask |= 1 << chan,
++            None => out.push(PsInput {
++                usage: Usage::Generic,
++                row,
++                mask: 1 << chan,
++                attr,
++                flat,
++                fp16: false,
++                pack2: false,
++                row2: row,
++            }),
++        }
++    }
++    out.sort_by_key(|i| i.attr);
++    Ok(out)
++}
++
++/// The render targets a linked pixel program exports to, and whether it
++/// exports depth.
++///
++/// Fails for exports whose meaning depends on registers the pipeline's
++/// image is not known to hold (`DB_SHADER_CONTROL`: stencil and coverage),
++/// and for colour exports in another form than FP16 pairs.
++pub(crate) fn ps_outputs(p: &Program, io: &LinkedIo) -> Result<(Vec<u8>, bool), ShaderError> {
++    let mut targets: Vec<u8> = Vec::new();
++    let mut depth = false;
++    for (at, target, mask, compr) in exports(p) {
++        match target {
++            0..=7 => match io.col_format >> (4 * target) & 0xF {
++                // A target the registers switch off: the export is dropped.
++                0 => {}
++                COL_FP16 if compr => {
++                    if !targets.contains(&target) {
++                        targets.push(target);
++                    }
++                }
++                _ => return Err(unsupported(at, "a colour export of a linked program that is not FP16 pairs")),
++            },
++            8 if mask == 1 && !compr => depth = true,
++            8 => return Err(unsupported(at, "a stencil or coverage export of a linked program")),
++            9 => {}
++            _ => return Err(unsupported(at, "an export target")),
++        }
++    }
++    targets.sort_unstable();
++    Ok((targets, depth))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::ir;
++    use crate::native::InputElement;
++
++    const S_ENDPGM: u32 = 0xBF81_0000;
++    /// `s_mov_b64 s[10:11], s[0:1]`; `s_bfe_u32 s11, s11, 0x80000`;
++    /// `s_load_dwordx4 s[8:11], s[10:11], 0`; `v_add_nc_u32 v0, s2, v0`.
++    const TABLE: [u32; 7] = [
++        0xBE8A_0400,
++        0x938B_FF0B,
++        0x0008_0000,
++        0xF408_0205,
++        0xFA00_0000,
++        0x4A00_0002,
++        0xBF8C_C07F,
++    ];
++    /// `buffer_load_dwordx3 v[1:3], v0, s[8:11], 0 idxen` (offset 0).
++    const POSITION: [u32; 2] = [0xE03C_2000, 0x8002_0100];
++    /// `tbuffer_load_format_xyzw v[4:7], v0, s[8:11], 0 idxen` as
++    /// 8_8_8_8_UNORM at offset 12.
++    const COLOR: [u32; 2] = [0xE9C3_200C, 0x8002_0400];
++    /// `exp pos0, v1, v2, v3, v4 done`; `exp param0, v4, v5, v6, v7`.
++    const EXPORTS: [u32; 4] = [0xF800_08CF, 0x0403_0201, 0xF800_020F, 0x0706_0504];
++
++    fn element(name: &str, format: u32, offset: u32) -> InputElement {
++        InputElement {
++            name: name.into(),
++            index: 0,
++            format,
++            slot: 0,
++            offset,
++            per_instance: false,
++            step_rate: 0,
++        }
++    }
++
++    fn vertex(words: &[u32], inputs: Vec<InputElement>) -> (NativeProgram, Program) {
++        let native = NativeProgram {
++            stage: HwStage::Vs,
++            wave64: false,
++            vgprs: 48,
++            layout: vec![],
++            used: vec![],
++            io: StageIo::Linked(LinkedIo {
++                inputs,
++                ..LinkedIo::default()
++            }),
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++        };
++        let p = ir::build(&native.code, false, 48).unwrap();
++        (native, p)
++    }
++
++    fn code(parts: &[&[u32]]) -> Vec<u32> {
++        let mut words: Vec<u32> = parts.concat();
++        words.push(S_ENDPGM);
++        words
++    }
++
++    #[test]
++    fn fetches_become_entry_values_of_attribute_registers() {
++        let words = code(&[&TABLE, &POSITION, &COLOR, &EXPORTS]);
++        let layout = vec![element("POSITION", 6, 0), element("COLOR", 28, 12)];
++        let (native, mut p) = vertex(&words, layout);
++        assert_eq!(fetch(&mut p, &native), Ok(2));
++        let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
++        assert_eq!(names, ["exp", "exp", "s_endpgm"]);
++        // The exports read the attributes' registers as on entry: position
++        // x, y, z and the colour's four channels.
++        let input = |v: Value| p.inputs.iter().find(|i| i.1 == v).map(|i| i.0);
++        let read: Vec<_> = p.blocks[0].insts[1]
++            .reads
++            .iter()
++            .filter_map(|r| input(r.1))
++            .filter(|r| matches!(r, Reg::V(_)))
++            .collect();
++        assert_eq!(read, (0..4).map(|c| Reg::V(attribute_vgpr(1, c))).collect::<Vec<_>>());
++        let pos = &p.blocks[0].insts[0];
++        assert_eq!(pos.read(Reg::V(1)).and_then(input), Some(Reg::V(attribute_vgpr(0, 0))));
++        assert_eq!(pos.read(Reg::V(3)).and_then(input), Some(Reg::V(attribute_vgpr(0, 2))));
++        // The table's address and the base vertex are read no more.
++        assert!(!p.inputs.iter().any(|i| matches!(i.0, Reg::S(0..=2))));
++    }
++
++    #[test]
++    fn fetches_the_layout_does_not_describe_are_refused() {
++        let words = code(&[&TABLE, &POSITION, &COLOR, &EXPORTS]);
++        let refused = |layout: Vec<InputElement>| {
++            let (native, mut p) = vertex(&words, layout);
++            match fetch(&mut p, &native) {
++                Err(ShaderError::Unsupported { what, .. }) => what,
++                other => panic!("{other:?}"),
++            }
++        };
++        assert_eq!(refused(vec![element("POSITION", 6, 0)]), "a vertex fetch no input element describes");
++        // Two channels where three dwords are loaded; 16-bit channels
++        // loaded as dwords; a typed load of channels that convert otherwise;
++        // a format the table does not have.
++        let color = || element("COLOR", 28, 12);
++        assert_eq!(
++            refused(vec![element("POSITION", 16, 0), color()]),
++            "a vertex fetch no input element describes"
++        );
++        assert_eq!(
++            refused(vec![element("POSITION", 10, 0), color()]),
++            "a vertex fetch in another format than its input element's"
++        );
++        assert_eq!(
++            refused(vec![element("POSITION", 6, 0), element("COLOR", 30, 12)]),
++            "a vertex fetch in another format than its input element's"
++        );
++        assert_eq!(
++            refused(vec![element("POSITION", 6, 0), element("COLOR", 24, 12)]),
++            "a vertex fetch no input element describes"
++        );
++        let mut instance = color();
++        instance.per_instance = true;
++        assert_eq!(
++            refused(vec![element("POSITION", 6, 0), instance]),
++            "a per-instance element fetched by the vertex"
++        );
++    }
++
++    #[test]
++    fn a_fetch_may_take_one_channel_or_two_elements() {
++        // `tbuffer_load_format_x v1, v0, s[8:11], 0 idxen offset:3` as
++        // 8_UNORM: the colour's last byte. `buffer_load_dwordx4 v[4:7], v0,
++        // s[8:11], 0 idxen offset:4`: two elements of two floats.
++        let alpha = [0xE808_2003, 0x8002_0100];
++        let both = [0xE038_2004, 0x8002_0400];
++        let words = code(&[&TABLE, &alpha, &both, &EXPORTS]);
++        let layout = vec![element("COLOR", 28, 0), element("TEXCOORD", 16, 4), element("POSITION", 16, 12)];
++        let (native, mut p) = vertex(&words, layout);
++        assert_eq!(fetch(&mut p, &native), Ok(2));
++        let input = |v: Value| p.inputs.iter().find(|i| i.1 == v).map(|i| i.0);
++        let pos = &p.blocks[0].insts[0];
++        assert_eq!(pos.read(Reg::V(1)).and_then(input), Some(Reg::V(attribute_vgpr(0, 3))));
++        let read: Vec<_> = p.blocks[0].insts[1]
++            .reads
++            .iter()
++            .filter_map(|r| input(r.1))
++            .filter(|r| matches!(r, Reg::V(_)))
++            .collect();
++        let expected = [(1, 0), (1, 1), (2, 0), (2, 1)].map(|(row, c)| Reg::V(attribute_vgpr(row, c)));
++        assert_eq!(read, expected);
++        // A byte in the middle of a float is no channel.
++        let (native, mut p) = vertex(&words, vec![element("COLOR", 16, 0), element("TEXCOORD", 16, 4)]);
++        assert_eq!(
++            fetch(&mut p, &native),
++            Err(unsupported(0x1c, "a vertex fetch in another format than its input element's"))
++        );
++    }
++
++    #[test]
++    fn a_fetch_by_another_index_or_a_descriptor_read_as_data_is_refused() {
++        // The index is v0 alone: the add is left out.
++        let words = code(&[&TABLE[..5], &POSITION, &EXPORTS]);
++        let (native, mut p) = vertex(&words, vec![element("POSITION", 6, 0)]);
++        assert_eq!(
++            fetch(&mut p, &native),
++            Err(unsupported(0x14, "a vertex fetch that is not indexed by the vertex"))
++        );
++        // `s_mov_b32 s20, s8`: a descriptor dword copied.
++        let words = code(&[&TABLE, &POSITION, &[0xBE94_0308], &EXPORTS]);
++        let (native, mut p) = vertex(&words, vec![element("POSITION", 6, 0)]);
++        assert_eq!(
++            fetch(&mut p, &native),
++            Err(unsupported(0x24, "a vertex buffer descriptor read as data"))
++        );
++    }
++
++    #[test]
++    fn other_programs_are_left_alone() {
++        let words = code(&[&TABLE, &POSITION, &EXPORTS]);
++        let (mut native, mut p) = vertex(&words, vec![element("POSITION", 6, 0)]);
++        native.io = StageIo::Vs {
++            inputs: vec![],
++            outputs: vec![],
++        };
++        let before = p.clone();
++        assert_eq!(fetch(&mut p, &native), Ok(0));
++        assert_eq!(p, before);
++    }
++
++    #[test]
++    fn parameters_and_attributes_meet_by_number() {
++        let words = code(&[&TABLE, &POSITION, &COLOR, &EXPORTS]);
++        let (_, p) = vertex(&words, vec![]);
++        let outputs = vs_outputs(&p);
++        assert_eq!(outputs.len(), 1);
++        assert_eq!((outputs[0].0.param, outputs[0].0.row, outputs[0].1), (0, 1, 0xF));
++
++        // v_interp_p1_f32 v2, v0, attr1.x; v_interp_p2_f32 v2, v1, attr1.x;
++        // v_interp_mov_f32 v3, p0, attr0.y; exp mrt0 v2, v2, v3, v3 compr
++        // done vm.
++        let pixel = [0xC808_0400, 0xC809_0401, 0xC80E_0102, 0xF800_1C0F, 0x8080_0302, S_ENDPGM];
++        let code: Vec<u8> = pixel.iter().flat_map(|w| w.to_le_bytes()).collect();
++        let p = ir::build(&code, true, 16).unwrap();
++        let io = |input_cntl: &[u32], col_format| LinkedIo {
++            input_cntl: input_cntl.to_vec(),
++            col_format,
++            ..LinkedIo::default()
++        };
++        // Attribute 1 reads parameter 2; attribute 0 is flat and read so.
++        let inputs = ps_inputs(&p, &io(&[0x400, 2], 4)).unwrap();
++        let seen: Vec<_> = inputs.iter().map(|i| (i.attr, i.row, i.mask, i.flat)).collect();
++        assert_eq!(seen, [(0, 1, 2, true), (1, 3, 1, false)]);
++        assert_eq!(ps_outputs(&p, &io(&[], 4)), Ok((vec![0], false)));
++        // A target the registers switch off is no output.
++        assert_eq!(ps_outputs(&p, &io(&[], 0)), Ok((vec![], false)));
++
++        let what = |r: Result<Vec<PsInput>, ShaderError>| match r {
++            Err(ShaderError::Unsupported { what, .. }) => what,
++            other => panic!("{other:?}"),
++        };
++        assert_eq!(what(ps_inputs(&p, &io(&[0x400], 4))), "an interpolated attribute past the pixel input controls");
++        assert_eq!(what(ps_inputs(&p, &io(&[0x400, 0x401], 4))), "an interpolation of a flat-shaded attribute");
++        assert!(what(ps_inputs(&p, &io(&[0x400, 0x8_0001], 4))).contains("16-bit"));
++        // Exports specialised to another format are not FP16 pairs.
++        assert!(ps_outputs(&p, &io(&[], 9)).is_err());
++    }
++}
+diff --git a/crates/victory-shader/src/native.rs b/crates/victory-shader/src/native.rs
+index bea8fe69..e8972e1c 100644
+--- a/crates/victory-shader/src/native.rs
++++ b/crates/victory-shader/src/native.rs
+@@ -136,6 +136,51 @@ const PACKET_RSRC1: usize = 0x14;
+ const PACKET_RSRC2: usize = 0x18;
+ const FSPX_RECORDS: usize = 0x18;
+ const FSPX_RECORD: usize = 32;
++/// The pipeline metadata entry of an `FSPX` part (a hash).
++const FSPX_PIPELINE_METADATA: u32 = 1;
++/// What a compute program's metadata starts with (`fspx_program`).
++const FSPX_META_TAG: u32 = 0x403;
++/// Bytes of a compute program's metadata its size field leaves out.
++const FSPX_META_UNCOUNTED: usize = 0x14;
++/// Where its record count sits.
++const FSPX_META_COUNT: usize = 0x14;
++/// Bytes of a compute pipeline's register packet.
++const FSPX_PACKET_SIZE: usize = 0x1c;
++/// The part of a container we make around a linked program.
++const LINKED_MAGIC: &[u8; 4] = b"VLNK";
++const LINKED_VERSION: u32 = 1;
++const LINKED_TAG: u32 = 2;
++const LINKED_RECORDS: usize = 0x10;
++/// The low 15 bits of the dword that counts a linked program's records.
++const LINKED_MARK: u32 = 0x440;
++/// Dwords a linked code block has past what its metadata counts.
++const LINKED_CODE_EXTRA: usize = 10;
++/// Where a register image says where its last section is.
++const REGS_SECTION: usize = 0x28;
++/// What that offset counts from.
++const REGS_SECTION_BASE: usize = 0x1c;
++/// The last section's place in the images of vertex plus pixel pipelines.
++const REGS_LAST: usize = 0x138;
++/// Its dwords before the pixel input controls, and after them.
++const REGS_LAST_HEAD: usize = 14;
++const REGS_LAST_TAIL: usize = 3;
++const REGS_VS_RSRC1: usize = 0x38;
++const REGS_PS_RSRC1: usize = 0x4c;
++const REGS_PS_INPUT_ENA: usize = 0x58;
++const REGS_PS_IN_CONTROL: usize = 0x5c;
++const REGS_COL_FORMAT: usize = 0x70;
++const REGS_COLOR_CONTROL: usize = 0x7c;
++const REGS_VS_OUT_CONFIG: usize = 0x84;
++const REGS_DEPTH_CONTROL: usize = 0xb8;
++const REGS_STENCIL_REF_MASK: usize = 0xc0;
++const REGS_BLEND: usize = 0xd0;
++const LAYOUT_TARGET_FORMATS: usize = 0x10;
++const LAYOUT_SAMPLE_MASK: usize = 0x1c;
++const LAYOUT_DEPTH_FORMAT: usize = 0x24;
++const LAYOUT_ELEMENTS_SIZE: usize = 0x38;
++const LAYOUT_ELEMENT_COUNT: usize = 0x4c;
++const LAYOUT_ELEMENTS: usize = 0x50;
++const MAX_INPUT_ELEMENTS: u32 = 32;
+ /// Unpacked blobs are a few KiB; refuse to allocate for absurd sizes.
+ const MAX_UNPACKED: u64 = 16 << 20;
+ 
+@@ -284,6 +329,50 @@ pub enum StageIo {
+     },
+     Cs(ComputeIo),
+     Ms(MeshIo),
++    /// A linked vertex or pixel program ([`linked_program`]): no stage data,
++    /// its I/O is derived from the code (`crate::linked`).
++    Linked(LinkedIo),
++}
++
++/// What a linked program's I/O is derived with besides its code: pipeline
++/// state the title passes beside it ([`GraphicsRegs`], [`InputLayout`]).
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct LinkedIo {
++    /// Vertex: the pipeline's input elements. The code fetches its vertices
++    /// itself; each of its loads is one of these, by slot and byte offset.
++    pub inputs: Vec<InputElement>,
++    /// Pixel: `SPI_PS_INPUT_ENA`, which system values arrive in VGPRs.
++    pub input_ena: u32,
++    /// Pixel: `SPI_SHADER_COL_FORMAT`, 4 bits per render target: what the
++    /// code's exports are specialised to (4: two 16-bit floats per dword).
++    pub col_format: u32,
++    /// Pixel: `SPI_PS_INPUT_CNTL_<k>` of attribute k (`v_interp` `attr<k>`):
++    /// the vertex program's parameter it reads in bits 0-4, and how.
++    pub input_cntl: Vec<u32>,
++    /// The stage's `SPI_SHADER_PGM_RSRC2`: its count of user SGPRs in bits
++    /// 1-5 ([`LinkedIo::user_sgprs`]).
++    pub rsrc2: u32,
++}
++
++impl LinkedIo {
++    /// User SGPRs the hardware loads before the system ones (a pixel
++    /// program's primitive mask comes next).
++    pub fn user_sgprs(&self) -> u8 {
++        (self.rsrc2 >> 1 & 0x1F) as u8
++    }
++}
++
++/// One element of a pipeline's input layout, as D3D12 describes it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct InputElement {
++    pub name: String,
++    pub index: u32,
++    /// DXGI format, as the title numbers it.
++    pub format: u32,
++    pub slot: u32,
++    pub offset: u32,
++    pub per_instance: bool,
++    pub step_rate: u32,
+ }
+ 
+ /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
+@@ -426,11 +515,15 @@ pub struct UsedResource {
+ }
+ 
+ /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
+-/// ([`fspx_program`]); empty for the PC layout.
++/// ([`fspx_program`], or a linked program we wrapped ourselves:
++/// [`linked_container`]); empty for the PC layout.
+ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+     if part.starts_with(b"FSPX") {
+         return Ok(vec![fspx_program(part)?]);
+     }
++    if part.starts_with(LINKED_MAGIC) {
++        return Ok(vec![linked_part(part)?]);
++    }
+     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+         return Ok(Vec::new());
+     }
+@@ -469,17 +562,13 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+ ///         +0x18 COMPUTE_PGM_RSRC2
+ /// kind 1  pipeline metadata (a hash); kind 6 the GFX10 code
+ /// kind 7  program metadata: u32 0x403, u32 size - 0x14, u32 code dwords,
+-///         u64 0, u8 0x40, u8 first user-data dword, u8 count of 0x41
+-///         records, u8 0; then 32-byte records from +0x18, each a u32 tag:
+-///   0x41  a resource the code reads: u8 resource type (as FSSM's used
+-///         entries), u8 root type, u16 0, u32 table offset (dwords), u32
+-///         register, u32 view dimension (1 buffer, 4 2D, 0 root view),
+-///         u8 descriptor dwords, u8 user-data dword, u8 root slot, u8 0,
+-///         u32 -1, u32 0
+-///   0x42  a view declaration: u32 0, u8 1, u8 class (0 SRV, 1 UAV),
+-///         u8 resource kind (DXIL's), u8 0, u32 register
+-///   0x43  the shader hash (16 B); the last record
++///         u64 0, u32 0x440 in its low 15 bits and the count of records
++///         above them; then 32-byte records from +0x18 ([`resource_records`])
+ /// ```
++///
++/// (The count was read as "u8 0x40, u8 first user-data dword, u8 count of
++/// 0x41 records" until the linked programs' metadata showed what it counts:
++/// every record, in all 9 blocks compared.)
+ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
+     if u32_at(part, 4)? != FSPX_VERSION {
+         return Err(Malformed("unknown FSPX version"));
+@@ -510,19 +599,144 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
+     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
+     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
+     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
++    let (mut layout, used) = resource_records(meta.get(FSPX_RECORDS..).unwrap_or(&[]))?;
++    // The title's own programs (device method 0x218, P.4) also get the
++    // resource and sampler heaps' 32-bit bases in the last two user SGPRs,
++    // which the metadata does not list: they fetch descriptors from the heap
++    // by index (`s_add_u32 addr, s[n-2], index * 32`). Taken as such where
++    // no listed parameter covers them.
++    let user_sgprs = ((u32_at(packet, PACKET_RSRC2)? >> 1) & 0x1F) as u8;
++    let covered = |layout: &[RootParam], r: u8| {
++        layout
++            .iter()
++            .any(|p| (p.user_data..p.user_data.saturating_add(p.sgprs as u8)).contains(&r))
++    };
++    for (root, at, slot) in [(RootType::ResourceHeap, 2, 0xFE), (RootType::SamplerHeap, 1, 0xFF)] {
++        if let Some(r) = user_sgprs.checked_sub(at)
++            && !covered(&layout, r)
++            && layout.iter().any(|p| p.user_data < r)
++        {
++            layout.push(RootParam {
++                root,
++                table_offset_dwords: 0,
++                sgprs: 1,
++                base_register: 0,
++                user_data: r,
++                slot,
++            });
++        }
++    }
++    Ok(NativeProgram {
++        stage: HwStage::Cs,
++        wave64,
++        vgprs,
++        layout,
++        used,
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: u32_at(packet, PACKET_RSRC2)?,
++            threads: [threads(0)?, threads(1)?, threads(2)?],
++        }),
++        code: code.to_vec(),
++    })
++}
++
++/// A compute pipeline as device method 0x218 gets it, made a container of
++/// one `ACCC` part ([`fspx_program`] reads it like any other): the four
++/// blocks a deserialized compute pipeline names are the entries of an
++/// `FSPX` part, kinds 0 (`packet`), 1 (`pipeline_meta`), 6 (`code`) and 7
++/// (`meta`), in the same layout.
++///
++/// Everything [`fspx_program`] reads is checked first, and that code and
++/// metadata are one program's (the hash of the code's leading `v_nop`s is
++/// the metadata's 0x43 record, as in [`linked_program`]): a block that is
++/// something else is an error, not a container.
++pub fn deserialized_compute_container(
++    packet: &[u8],
++    pipeline_meta: &[u8],
++    code: &[u8],
++    meta: &[u8],
++) -> Result<Vec<u8>, ShaderError> {
++    if packet.len() != FSPX_PACKET_SIZE {
++        return Err(Malformed("a compute packet of another size"));
++    }
++    if u32_at(meta, 0)? != FSPX_META_TAG {
++        return Err(Malformed("unknown compute metadata"));
++    }
++    if u32_at(meta, 4)? as usize + FSPX_META_UNCOUNTED != meta.len() {
++        return Err(Malformed("compute metadata size disagrees"));
++    }
++    if u32_at(meta, 8)? as usize * 4 != code.len() {
++        return Err(Malformed("compute code size disagrees"));
++    }
++    let count = u32_at(meta, FSPX_META_COUNT)?;
++    if count & 0x7FFF != LINKED_MARK {
++        return Err(Malformed("unknown compute metadata"));
++    }
++    if FSPX_RECORDS + FSPX_RECORD * (count >> 15) as usize != meta.len() {
++        return Err(Malformed("compute metadata record count disagrees"));
++    }
++    let hash = match meta[FSPX_RECORDS..].as_chunks::<FSPX_RECORD>().0.last() {
++        Some(e) if e[0] == 0x43 => [le32(e, 4), le32(e, 8), le32(e, 12), le32(e, 16)],
++        _ => return Err(Malformed("compute metadata without a hash")),
++    };
++    if code_hash(code)? != hash {
++        return Err(Malformed("compute code and metadata of different programs"));
++    }
++    let entries = [
++        (FSPX_PACKET, packet),
++        (FSPX_PIPELINE_METADATA, pipeline_meta),
++        (FSPX_CODE, code),
++        (FSPX_METADATA, meta),
++    ];
++    let mut at = FSPX_HEADER + 16 * entries.len();
++    let total = at + entries.iter().map(|(_, b)| b.len()).sum::<usize>();
++    let mut part = b"FSPX".to_vec();
++    for v in [FSPX_VERSION, entries.len() as u32, total as u32] {
++        part.extend(v.to_le_bytes());
++    }
++    for (kind, block) in &entries {
++        for v in [*kind, at as u32, block.len() as u32, 0] {
++            part.extend(v.to_le_bytes());
++        }
++        at += block.len();
++    }
++    for (_, block) in &entries {
++        part.extend(*block);
++    }
++    fspx_program(&part)?;
++    Ok(crate::dxbc::build(&[(crate::FourCC::ACCC, &part)]))
++}
++
++/// The root parameters and used resources that the 32-byte records of a
++/// program's metadata list: the records of an `FSPX` part's kind 7
++/// ([`fspx_program`]) and of a linked program ([`linked_program`]) alike.
++/// Each starts with a u32 tag:
++///
++/// ```text
++/// 0x41  a resource the code reads: u8 resource type (as FSSM's used
++///       entries), u8 root type, u16 0, u32 table offset (dwords), u32
++///       register, u32 (see below), u8 descriptor dwords, u8 user-data
++///       dword, u8 root slot, u8 0, u32 -1, u32 0
++/// 0x42  a view declaration: u32 0, u8 1, u8 class (0 SRV, 1 UAV),
++///       u8 resource kind (DXIL's), u8 0, u32 register
++/// 0x43  the shader hash (16 B); the last record
++/// ```
++///
++/// The u32 after the register was read as a view dimension (1 buffer, 4 2D,
++/// 0 root view). In the linked programs it is 4 for a texture and looks like
++/// the stride for a buffer (0x80, 0x40; 0x88, 0x44, 0x5c in the compute
++/// ones).
++/// shortcut: it is not taken as the stride (`stride` stays 0, as before),
++/// until a program that indexes such a buffer shows which reading is right.
++fn resource_records(records: &[u8]) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
+     let mut layout: Vec<RootParam> = Vec::new();
+     let mut used = Vec::new();
+-    for e in meta
+-        .get(FSPX_RECORDS..)
+-        .unwrap_or(&[])
+-        .as_chunks::<FSPX_RECORD>()
+-        .0
+-    {
++    for e in records.as_chunks::<FSPX_RECORD>().0 {
+         match e[0] {
+             0x41 => {}
+             0x42 => continue,
+             0x43 => break,
+-            _ => return Err(Malformed("unknown FSPX metadata record")),
++            _ => return Err(Malformed("unknown program metadata record")),
+         }
+         let root = RootType::from_raw(e[5].into());
+         let u = UsedResource {
+@@ -546,7 +760,16 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
+             RootType::Descriptor => 2,
+             // The code holds its words; no user data.
+             RootType::ImmediateSampler => 0,
+-            _ => return Err(Malformed("an FSPX resource of an unknown root type")),
++            // Root constants (the linked pixel programs' `b500`, indices
++            // into the sampler heap). The record does not say how many: its
++            // descriptor-dwords byte is 4 where the stage's user SGPRs
++            // leave room for two, and two are read.
++            // shortcut: only the first dword is the parameter's here; a
++            // program that reads another finds an SGPR nothing fills and is
++            // refused. (`linked_part`, which knows the stage's user SGPRs,
++            // widens it.)
++            RootType::Constants => 1,
++            _ => return Err(Malformed("a metadata resource of an unknown root type")),
+         };
+         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
+             layout.push(RootParam {
+@@ -560,20 +783,443 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
+         }
+         used.push(u);
+     }
++    Ok((layout, used))
++}
++
++/// The 128-bit hash the console compiler stores in the operand fields of a
++/// program's two leading `v_nop`s (three dwords each, the third a literal):
++/// dwords 0, 2, 3 and 5, the upper halves of dwords 0 and 3 taken from the
++/// dword after each around its bit 8. The metadata's 0x43 record holds the
++/// same four dwords.
++fn code_hash(code: &[u8]) -> Result<[u32; 4], ShaderError> {
++    let w = |i: usize| u32_at(code, 4 * i);
++    let split = |low: u32, next: u32| low & 0xFFFF | (next & 0xFF) << 16 | (next >> 9 & 0xFF) << 24;
++    Ok([split(w(0)?, w(1)?), w(2)?, split(w(3)?, w(4)?), w(5)?])
++}
++
++/// A vertex or pixel program as device method 0x1c8 gets it: the code as
++/// the hardware runs it (linked: the vertex fetch inlined, the pixel exports
++/// specialised to their render targets' formats) and its metadata, without
++/// a container or stage data. `rsrc1` is the stage's
++/// `SPI_SHADER_PGM_RSRC1` and `wave64` its wave size, both from the
++/// pipeline's registers ([`GraphicsRegs`]). Layout as observed:
++///
++/// ```text
++/// code  two v_nop holding the program's hash, the code up to s_endpgm,
++///       ten s_code_end, a trailer of 5 dwords, padding
++/// meta  +0x00 u32 2, +0x04 u32 size - 0x0c, +0x08 u32 code dwords - 10,
++///       +0x0c u32 0x440 in its low 15 bits and the count of records above
++///       them; then 32-byte records from +0x10 ([`resource_records`])
++/// ```
++///
++/// Everything stated is checked, and that code and metadata are one
++/// program's (the hash): a block that is something else is an error, not a
++/// program. The result's I/O is [`StageIo::Linked`] with nothing in it: the
++/// caller adds what the pipeline says ([`LinkedIo`]).
++pub fn linked_program(
++    stage: HwStage,
++    code: &[u8],
++    meta: &[u8],
++    rsrc1: u32,
++    wave64: bool,
++) -> Result<NativeProgram, ShaderError> {
++    if !matches!(stage, HwStage::Vs | HwStage::Ps) {
++        return Err(Malformed("a linked program of another stage"));
++    }
++    if u32_at(meta, 0)? != LINKED_TAG {
++        return Err(Malformed("unknown linked metadata"));
++    }
++    if u32_at(meta, 4)? as usize + 0xc != meta.len() {
++        return Err(Malformed("linked metadata size disagrees"));
++    }
++    if (u32_at(meta, 8)? as usize + LINKED_CODE_EXTRA) * 4 != code.len() {
++        return Err(Malformed("linked code size disagrees"));
++    }
++    let count = u32_at(meta, 0xc)?;
++    if count & 0x7FFF != LINKED_MARK {
++        return Err(Malformed("unknown linked metadata"));
++    }
++    let count = (count >> 15) as usize;
++    if LINKED_RECORDS + FSPX_RECORD * count != meta.len() {
++        return Err(Malformed("linked metadata record count disagrees"));
++    }
++    let records = &meta[LINKED_RECORDS..];
++    let hash = match records.as_chunks::<FSPX_RECORD>().0.last() {
++        Some(e) if e[0] == 0x43 => [le32(e, 4), le32(e, 8), le32(e, 12), le32(e, 16)],
++        _ => return Err(Malformed("linked metadata without a hash")),
++    };
++    if code_hash(code)? != hash {
++        return Err(Malformed("linked code and metadata of different programs"));
++    }
++    let (layout, used) = resource_records(records)?;
++    // VGPRs in granules of 4 (wave64) or 8 (wave32).
++    let granules = (rsrc1 & 0x3F) + 1;
+     Ok(NativeProgram {
+-        stage: HwStage::Cs,
++        stage,
+         wave64,
+-        vgprs,
++        vgprs: (granules * if wave64 { 4 } else { 8 }).min(256) as u16,
+         layout,
+         used,
+-        io: StageIo::Cs(ComputeIo {
+-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+-            threads: [threads(0)?, threads(1)?, threads(2)?],
+-        }),
++        io: StageIo::Linked(LinkedIo::default()),
+         code: code.to_vec(),
+     })
+ }
+ 
++/// A linked program as a container of our own making, so that it goes
++/// wherever the title's containers go (the shader table, the translation
++/// cache, [`native_programs`]): one `ACCC` part, native code in place of
++/// `DXIL`, that holds what [`linked_program`] is given and `io`.
++///
++/// ```text
++/// "VLNK" u32 version (1), u32 stage (0 vertex, 1 pixel), u32 wave64,
++///        u32 rsrc1, u32 rsrc2, u32 SPI_PS_INPUT_ENA,
++///        u32 SPI_SHADER_COL_FORMAT, u32 input control count, u32 input
++///        element count, u32 code bytes, u32 metadata bytes; then the input
++///        controls, the elements (as in the title's layout block,
++///        [`InputLayout`]), the code, the metadata
++/// ```
++///
++/// A program whose metadata declares a sampler no record places (a 0x42
++/// record of class 3) picks it from the sampler heap, by an index in a root
++/// constant: its layout gets the heap, whose base the code reads from the
++/// stage's last user SGPR.
++/// shortcut: that the last user-data dword is the sampler heap's base is
++/// read off the code of the eight pixel programs seen that do this (they
++/// load 16 bytes at `s11 + (constant << 4)` with 12 user SGPRs, one of
++/// them for each of two constants), not off anything that says so.
++///
++/// Fails where [`linked_program`] does, and where the part would not give
++/// its program back: a container is only made of a program that is one.
++pub fn linked_container(
++    stage: HwStage,
++    code: &[u8],
++    meta: &[u8],
++    rsrc1: u32,
++    wave64: bool,
++    io: &LinkedIo,
++) -> Result<Vec<u8>, ShaderError> {
++    let mut part = LINKED_MAGIC.to_vec();
++    let head = [
++        LINKED_VERSION,
++        u32::from(stage == HwStage::Ps),
++        u32::from(wave64),
++        rsrc1,
++        io.rsrc2,
++        io.input_ena,
++        io.col_format,
++        io.input_cntl.len() as u32,
++        io.inputs.len() as u32,
++        code.len() as u32,
++        meta.len() as u32,
++    ];
++    for v in head.iter().chain(&io.input_cntl) {
++        part.extend(v.to_le_bytes());
++    }
++    for e in &io.inputs {
++        part.extend((e.name.len() as u32 + 1).to_le_bytes());
++        part.extend(e.name.as_bytes());
++        part.push(0);
++        let fields = [e.index, e.format, e.slot, e.offset, u32::from(e.per_instance), e.step_rate];
++        part.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
++    }
++    part.extend(code);
++    part.extend(meta);
++    linked_part(&part)?;
++    Ok(crate::dxbc::build(&[(crate::FourCC::ACCC, &part)]))
++}
++
++/// The program of a [`linked_container`]'s part.
++fn linked_part(part: &[u8]) -> Result<NativeProgram, ShaderError> {
++    const SHORT: ShaderError = Malformed("linked part out of bounds");
++    let mut rest = part.get(4..).ok_or(SHORT)?;
++    let mut take = |n: usize| -> Result<&[u8], ShaderError> {
++        let (taken, after) = rest.split_at_checked(n).ok_or(SHORT)?;
++        rest = after;
++        Ok(taken)
++    };
++    let head: Vec<u32> = take(44)?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
++    let [version, stage, wave64, rsrc1, rsrc2, input_ena, col_format, cntl, elements, code, meta] = head[..] else {
++        return Err(SHORT);
++    };
++    if version != LINKED_VERSION || stage > 1 || wave64 > 1 {
++        return Err(Malformed("unknown linked part"));
++    }
++    if cntl > MAX_SEMANTICS || elements > MAX_INPUT_ELEMENTS {
++        return Err(Malformed("implausible linked part"));
++    }
++    let input_cntl = take(4 * cntl as usize)?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
++    let mut inputs = Vec::new();
++    for _ in 0..elements {
++        inputs.push(input_element(&mut take)?);
++    }
++    let (code, meta) = (take(code as usize)?, take(meta as usize)?);
++    let stage = if stage == 1 { HwStage::Ps } else { HwStage::Vs };
++    let mut program = linked_program(stage, code, meta, rsrc1, wave64 == 1)?;
++    let io = LinkedIo {
++        inputs,
++        input_ena,
++        col_format,
++        input_cntl,
++        rsrc2,
++    };
++    // (`linked_program` has checked the metadata's size)
++    let records = meta[LINKED_RECORDS..].as_chunks::<FSPX_RECORD>().0;
++    let placed = |register: u32| records.iter().any(|e| e[0] == 0x41 && e[4] == 1 && le32(e, 12) == register);
++    if records.iter().any(|e| e[0] == 0x42 && e[9] == 3 && !placed(le32(e, 12))) {
++        let last = io.user_sgprs().checked_sub(1).ok_or(Malformed("a heap sampler without user data"))?;
++        if program.layout.iter().any(|p| u32::from(p.user_data) + p.sgprs > u32::from(last)) {
++            return Err(Malformed("a heap sampler without room for its heap"));
++        }
++        program.layout.push(RootParam {
++            root: RootType::SamplerHeap,
++            table_offset_dwords: 0,
++            sgprs: 1,
++            base_register: 0,
++            user_data: last,
++            // No parameter of the title's root signature.
++            slot: u8::MAX,
++        });
++    }
++    // Root constants run up to the next parameter, or to the end of the
++    // user SGPRs: their record does not say how many there are
++    // ([`resource_records`]), and one program reads two (both of them
++    // sampler indices, in s9 and s10 before the heap's base in s11).
++    let starts: Vec<u8> = program.layout.iter().map(|p| p.user_data).collect();
++    for p in program.layout.iter_mut().filter(|p| p.root == RootType::Constants) {
++        let next = starts.iter().copied().filter(|&s| s > p.user_data).min();
++        let end = next.unwrap_or(io.user_sgprs());
++        if end > p.user_data {
++            p.sgprs = u32::from(end - p.user_data);
++        }
++    }
++    program.io = StageIo::Linked(io);
++    Ok(program)
++}
++
++/// One input element as the title's layout block and our linked part hold
++/// it, unaligned: u32 name length with its NUL, the name, u32 semantic
++/// index, u32 format, u32 slot, u32 byte offset, u32 class (1 per
++/// instance), u32 step rate.
++fn input_element<'a>(
++    take: &mut impl FnMut(usize) -> Result<&'a [u8], ShaderError>,
++) -> Result<InputElement, ShaderError> {
++    let len = le32(take(4)?, 0) as usize;
++    let name = match take(len)?.split_last() {
++        Some((0, name)) if name.iter().all(|b| b.is_ascii_graphic()) => name,
++        _ => return Err(Malformed("an input element's name")),
++    };
++    let name = String::from_utf8_lossy(name).into_owned();
++    let f = take(24)?;
++    let class = le32(f, 16);
++    if class > 1 {
++        return Err(Malformed("an input element's class"));
++    }
++    Ok(InputElement {
++        name,
++        index: le32(f, 0),
++        format: le32(f, 4),
++        slot: le32(f, 8),
++        offset: le32(f, 12),
++        per_instance: class == 1,
++        step_rate: le32(f, 20),
++    })
++}
++
++/// The register image device method 0x1c8 gets with a pipeline's programs.
++/// Offsets as observed in the 16 descriptions a run dumped; the ones marked
++/// guess track nothing else we can see.
++///
++/// ```text
++/// +0x28 u16 offset (from +0x1c) and u16 size of the image's last section,
++///       which ends the image
++/// +0x38 SPI_SHADER_PGM_RSRC1_VS, +0x3c RSRC2_VS
++/// +0x4c SPI_SHADER_PGM_RSRC1_PS, +0x50 RSRC2_PS (0 without a pixel program)
++/// +0x58 SPI_PS_INPUT_ENA (guess: 2, and i/j are in v0/v1)
++/// +0x5c SPI_PS_IN_CONTROL (NUM_INTERP is the vertex program's parameter
++///       count; bit 15 PS_W32_EN)
++/// +0x70 SPI_SHADER_COL_FORMAT (4: FP16_ABGR; 0 without a pixel program)
++/// +0x7c CB_COLOR_CONTROL
++/// +0x84 SPI_VS_OUT_CONFIG
++/// +0xb8 DB_DEPTH_CONTROL, +0xbc DB_STENCIL_CONTROL (guess: they decode as
++///       such in every image: depth off and "always" where only colour is
++///       drawn, depth on and written in the one without a pixel program)
++/// +0xc0 DB_STENCILREFMASK, +0xc4 DB_STENCILREFMASK_BF (guess)
++/// +0xd0 CB_BLEND0_CONTROL to CB_BLEND7_CONTROL
++/// last  14 dwords, then SPI_PS_INPUT_CNTL_0 to _<NUM_INTERP - 1>, padded to
++///       an even count, then 3 dwords
++/// ```
++///
++/// The last section is at +0x138 in the images of vertex plus pixel
++/// pipelines, which are 0x17c bytes without interpolants, 0x184 with two,
++/// 0x18c with three. An image that has it elsewhere (one of 0x200 bytes was
++/// seen, of a pipeline with another geometry stage in place of the vertex
++/// program) has other registers before it, so none of these offsets hold:
++/// it is refused.
++///
++/// Rasterizer state and the vertex stage's wave size are not identified.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GraphicsRegs {
++    pub vs_rsrc1: u32,
++    pub vs_rsrc2: u32,
++    pub ps_rsrc1: u32,
++    pub ps_rsrc2: u32,
++    pub ps_input_ena: u32,
++    pub ps_in_control: u32,
++    pub col_format: u32,
++    pub cb_color_control: u32,
++    pub vs_out_config: u32,
++    pub db_depth_control: u32,
++    pub db_stencil_control: u32,
++    /// Front, then back.
++    pub db_stencil_ref_mask: [u32; 2],
++    pub blend: [u32; 8],
++    /// `SPI_PS_INPUT_CNTL_<k>`, one per interpolated parameter.
++    pub ps_input_cntl: Vec<u32>,
++}
++
++impl GraphicsRegs {
++    pub fn parse(image: &[u8]) -> Result<Self, ShaderError> {
++        let at = |at: usize| u32_at(image, at);
++        let section = at(REGS_SECTION)?;
++        let (start, size) = (
++            REGS_SECTION_BASE + (section & 0xFFFF) as usize,
++            (section >> 16) as usize,
++        );
++        if start != REGS_LAST {
++            return Err(Malformed("a register image of another layout"));
++        }
++        if start + size != image.len() {
++            return Err(Malformed("register image size disagrees"));
++        }
++        let ps_in_control = at(REGS_PS_IN_CONTROL)?;
++        let interps = (ps_in_control & 0x3F) as usize;
++        if size != 4 * (REGS_LAST_HEAD + interps.next_multiple_of(2) + REGS_LAST_TAIL) {
++            return Err(Malformed("register image interpolant count disagrees"));
++        }
++        let mut blend = [0; 8];
++        for (i, b) in blend.iter_mut().enumerate() {
++            *b = at(REGS_BLEND + 4 * i)?;
++        }
++        Ok(GraphicsRegs {
++            vs_rsrc1: at(REGS_VS_RSRC1)?,
++            vs_rsrc2: at(REGS_VS_RSRC1 + 4)?,
++            ps_rsrc1: at(REGS_PS_RSRC1)?,
++            ps_rsrc2: at(REGS_PS_RSRC1 + 4)?,
++            ps_input_ena: at(REGS_PS_INPUT_ENA)?,
++            ps_in_control,
++            col_format: at(REGS_COL_FORMAT)?,
++            cb_color_control: at(REGS_COLOR_CONTROL)?,
++            vs_out_config: at(REGS_VS_OUT_CONFIG)?,
++            db_depth_control: at(REGS_DEPTH_CONTROL)?,
++            db_stencil_control: at(REGS_DEPTH_CONTROL + 4)?,
++            db_stencil_ref_mask: [at(REGS_STENCIL_REF_MASK)?, at(REGS_STENCIL_REF_MASK + 4)?],
++            blend,
++            ps_input_cntl: (0..interps)
++                .map(|k| at(REGS_LAST + 4 * (REGS_LAST_HEAD + k)))
++                .collect::<Result<_, _>>()?,
++        })
++    }
++
++    /// Whether the pixel stage runs 64 lanes a wave (`PS_W32_EN` clear).
++    pub fn ps_wave64(&self) -> bool {
++        self.ps_in_control >> 15 & 1 == 0
++    }
++
++    /// What the pixel program's I/O is derived with.
++    pub fn pixel_io(&self) -> LinkedIo {
++        LinkedIo {
++            inputs: Vec::new(),
++            input_ena: self.ps_input_ena,
++            col_format: self.col_format,
++            input_cntl: self.ps_input_cntl.clone(),
++            rsrc2: self.ps_rsrc2,
++        }
++    }
++
++    /// What the vertex program's I/O is derived with: `layout`'s elements.
++    pub fn vertex_io(&self, layout: &InputLayout) -> LinkedIo {
++        LinkedIo {
++            inputs: layout.elements.clone(),
++            rsrc2: self.vs_rsrc2,
++            ..LinkedIo::default()
++        }
++    }
++
++    /// Parameters the pixel stage interpolates (`NUM_INTERP`).
++    pub fn num_interp(&self) -> u32 {
++        self.ps_in_control & 0x3F
++    }
++}
++
++/// The block of formats and input layout device method 0x1c8 gets with a
++/// pipeline's programs (0x50 bytes and the elements, padded to 4). As
++/// observed; the fields marked guess are constant or nearly so in the 16
++/// descriptions seen:
++///
++/// ```text
++/// +0x00 u32 a hash or id
++/// +0x10 u8 x8 render target formats (one description has five targets and
++///       five bytes set)
++/// +0x1c u32 -1: the sample mask (guess)
++/// +0x24 u8 depth format, u8 render target count, u8 topology type (3
++///       triangles, 19 the console's rectangles)
++/// +0x38 u32 size of what follows +0x4c, before padding
++/// +0x4c u32 element count, then per element, unaligned: u32 name length
++///       with its NUL, the name, u32 semantic index, u32 format, u32 slot,
++///       u32 byte offset, u32 class (1 per instance), u32 step rate
++/// ```
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct InputLayout {
++    pub id: u32,
++    /// DXGI formats, as the title numbers them.
++    pub target_formats: [u8; 8],
++    pub sample_mask: u32,
++    pub depth_format: u8,
++    pub targets: u8,
++    /// D3D12's primitive topology type, with the console's own (19, 32).
++    pub topology: u8,
++    pub elements: Vec<InputElement>,
++}
++
++impl InputLayout {
++    pub fn parse(block: &[u8]) -> Result<Self, ShaderError> {
++        const SHORT: ShaderError = Malformed("input layout out of bounds");
++        let head = block.get(..LAYOUT_ELEMENTS).ok_or(SHORT)?;
++        let end = u32_at(head, LAYOUT_ELEMENTS_SIZE)? as usize + LAYOUT_ELEMENT_COUNT;
++        if end < LAYOUT_ELEMENTS || end.next_multiple_of(4) != block.len() {
++            return Err(Malformed("input layout size disagrees"));
++        }
++        let count = u32_at(head, LAYOUT_ELEMENT_COUNT)?;
++        if count > MAX_INPUT_ELEMENTS {
++            return Err(Malformed("implausible input element count"));
++        }
++        let mut rest = &block[LAYOUT_ELEMENTS..end];
++        let mut take = |n: usize| -> Result<&[u8], ShaderError> {
++            let (taken, after) = rest.split_at_checked(n).ok_or(SHORT)?;
++            rest = after;
++            Ok(taken)
++        };
++        let mut elements = Vec::new();
++        for _ in 0..count {
++            elements.push(input_element(&mut take)?);
++        }
++        if !rest.is_empty() {
++            return Err(Malformed("input layout size disagrees"));
++        }
++        Ok(InputLayout {
++            id: u32_at(head, 0)?,
++            target_formats: head[LAYOUT_TARGET_FORMATS..LAYOUT_TARGET_FORMATS + 8]
++                .try_into()
++                .expect("8 bytes"),
++            sample_mask: u32_at(head, LAYOUT_SAMPLE_MASK)?,
++            depth_format: head[LAYOUT_DEPTH_FORMAT],
++            targets: head[LAYOUT_DEPTH_FORMAT + 1],
++            topology: head[LAYOUT_DEPTH_FORMAT + 2],
++            elements,
++        })
++    }
++}
++
+ fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
+     data.get(at..at + 2)
+         .map(|b| u16::from_le_bytes([b[0], b[1]]))
+@@ -867,10 +1513,487 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+ }
+ 
++/// What a run with `VICTORY_PSO_DUMP` wrote of device methods 0x1c8's and
++/// 0x218's descriptions, when the worktree has it (`.agente/pso-dump`): the
++/// tests on the title's own blocks read them from there and pass without
++/// them, since no game data is kept in the repository.
++#[cfg(test)]
++pub(crate) mod dumped {
++    use std::path::PathBuf;
++
++    fn dir() -> PathBuf {
++        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.agente/pso-dump"))
++    }
++
++    /// The block description `description` ("00001") of device method 0x1c8
++    /// names at `word`.
++    pub(crate) fn block(description: &str, word: u32) -> Option<Vec<u8>> {
++        block_of("1c8", description, word)
++    }
++
++    /// The block a description of the method `slot` ("1c8", "218") names at
++    /// `word`.
++    pub(crate) fn block_of(slot: &str, description: &str, word: u32) -> Option<Vec<u8>> {
++        let prefix = format!("{slot}-{description}-w{word}-");
++        let entry = std::fs::read_dir(dir()).ok()?.flatten().find(|e| {
++            let name = e.file_name();
++            let name = name.to_string_lossy();
++            name.starts_with(&prefix) && name.ends_with(".bin")
++        })?;
++        std::fs::read(entry.path()).ok()
++    }
++
++    /// Every description of device method 0x1c8 dumped, in order.
++    pub(crate) fn descriptions() -> Vec<String> {
++        descriptions_of("1c8")
++    }
++
++    /// Every description of the method `slot` dumped, in order.
++    pub(crate) fn descriptions_of(slot: &str) -> Vec<String> {
++        let prefix = format!("{slot}-");
++        let mut out: Vec<String> = std::fs::read_dir(dir())
++            .into_iter()
++            .flatten()
++            .flatten()
++            .filter_map(|e| {
++                let name = e.file_name().to_string_lossy().into_owned();
++                Some(name.strip_prefix(&prefix)?.strip_suffix(".txt")?.to_owned())
++            })
++            .collect();
++        out.sort();
++        out
++    }
++
++    /// The compute container of a description of device method 0x218
++    /// (`super::deserialized_compute_container`), if all its blocks were
++    /// dumped.
++    pub(crate) fn compute(description: &str) -> Option<Result<Vec<u8>, crate::ShaderError>> {
++        let b = |word| block_of("218", description, word);
++        Some(super::deserialized_compute_container(&b(1)?, &b(3)?, &b(5)?, &b(7)?))
++    }
++}
++
++/// Linked programs made of a few instructions, in the form device method
++/// 0x1c8 gets them: for the tests here and of the translation.
++#[cfg(test)]
++pub(crate) mod fixture {
++    use super::{
++        FSPX_META_TAG, FSPX_META_UNCOUNTED, FSPX_RECORD, FSPX_RECORDS, LINKED_CODE_EXTRA, LINKED_MARK, LINKED_RECORDS,
++        LINKED_TAG,
++    };
++
++    pub(crate) const HASH: [u32; 4] = [0xD21D_A4DF, 0x1234_5678, 0x91FE_D799, 0x9ABC_DEF0];
++
++    pub(crate) fn words(words: &[u32]) -> Vec<u8> {
++        words.iter().flat_map(|w| w.to_le_bytes()).collect()
++    }
++
++    /// A linked code block: the two `v_nop`s holding `hash`, `body`,
++    /// `s_endpgm`, and the ten dwords the metadata does not count.
++    pub(crate) fn linked_code(hash: [u32; 4], body: &[u32]) -> Vec<u8> {
++        let nop = |h: u32, literal: u32| {
++            [0xD580_0000 | h & 0xFFFF, 0x03FE_0100 | h >> 16 & 0xFF | (h >> 24) << 9, literal]
++        };
++        let mut code = nop(hash[0], hash[1]).to_vec();
++        code.extend(nop(hash[2], hash[3]));
++        code.extend(body);
++        code.push(0xBF81_0000);
++        code.extend([0xBF9F_0000; LINKED_CODE_EXTRA]);
++        words(&code)
++    }
++
++    /// A resource record: an SRV of `dwords` at `offset` dwords of the table
++    /// in user-data dword 8 (root slot 0).
++    pub(crate) fn table_record(register: u32, offset: u32, dwords: u8) -> [u8; FSPX_RECORD] {
++        let mut e = [0; FSPX_RECORD];
++        e[0] = 0x41;
++        e[5] = 3;
++        e[8..12].copy_from_slice(&offset.to_le_bytes());
++        e[12..16].copy_from_slice(&register.to_le_bytes());
++        e[20..23].copy_from_slice(&[dwords, 8, 0]);
++        e
++    }
++
++    /// Linked metadata for `code` with `records` and the hash record.
++    pub(crate) fn linked_meta(code: &[u8], records: &[[u8; FSPX_RECORD]], hash: [u32; 4]) -> Vec<u8> {
++        let size = LINKED_RECORDS + FSPX_RECORD * (records.len() + 1);
++        let mut meta = words(&[
++            LINKED_TAG,
++            size as u32 - 0xc,
++            (code.len() / 4 - LINKED_CODE_EXTRA) as u32,
++            LINKED_MARK | (records.len() as u32 + 1) << 15,
++        ]);
++        for r in records {
++            meta.extend_from_slice(r);
++        }
++        meta.extend(words(&[0x43, hash[0], hash[1], hash[2], hash[3], 0, 0, 0]));
++        meta
++    }
++
++    /// Compute metadata for `code` (every dword of it counted) with
++    /// `records` and the hash record, as device method 0x218 gets it.
++    pub(crate) fn compute_meta(code: &[u8], records: &[[u8; FSPX_RECORD]], hash: [u32; 4]) -> Vec<u8> {
++        let size = FSPX_RECORDS + FSPX_RECORD * (records.len() + 1);
++        let mut meta = words(&[
++            FSPX_META_TAG,
++            (size - FSPX_META_UNCOUNTED) as u32,
++            (code.len() / 4) as u32,
++            0,
++            0,
++            LINKED_MARK | (records.len() as u32 + 1) << 15,
++        ]);
++        for r in records {
++            meta.extend_from_slice(r);
++        }
++        meta.extend(words(&[0x43, hash[0], hash[1], hash[2], hash[3], 0, 0, 0]));
++        meta
++    }
++
++    /// A compute pipeline's register packet: the thread-group size, the wave
++    /// size bit, `COMPUTE_PGM_RSRC1` and `COMPUTE_PGM_RSRC2`.
++    pub(crate) fn compute_packet(threads: [u16; 3], wave32: bool, rsrc1: u32, rsrc2: u32) -> Vec<u8> {
++        let [x, y, z] = threads.map(u32::from);
++        words(&[0, 0, 0, x | y << 16, z | u32::from(wave32) << 20, rsrc1, rsrc2])
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
++    use super::fixture::{HASH, compute_meta, compute_packet, linked_code, linked_meta, table_record, words};
+     use super::*;
+ 
++    #[test]
++    fn deserialized_compute_blocks_make_a_container_of_their_program() {
++        // s_mov_b32 s9, 0 before the end; 64 threads of one wave of 32.
++        let code = linked_code(HASH, &[0xBE89_0380]);
++        let meta = compute_meta(&code, &[table_record(13, 0, 4)], HASH);
++        // RSRC1: 2 granules of VGPRs; RSRC2: 2 user SGPRs, group id x, 1 id VGPR.
++        let packet = compute_packet([64, 1, 1], true, 0x01, 0x84);
++        let pipeline_meta = words(&[0x1234_5678, 3, 0, 0, 0]);
++        let container = deserialized_compute_container(&packet, &pipeline_meta, &code, &meta).unwrap();
++        let c = crate::Container::parse(&container).unwrap();
++        let [p] = &native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap()[..] else {
++            panic!("one program");
++        };
++        assert_eq!((p.stage, p.wave64, p.vgprs), (HwStage::Cs, false, 16));
++        assert_eq!(p.code, code);
++        assert_eq!(p.io, StageIo::Cs(ComputeIo { rsrc2: 0x84, threads: [64, 1, 1] }));
++        let used: Vec<_> = p.used.iter().map(|u| (u.lower_bound, u.table_offset_dwords, u.dwords)).collect();
++        assert_eq!(used, [(13, 0, 4)]);
++        // Without the wave size bit: waves of 64, granules of 4 VGPRs.
++        let wave64 = compute_packet([8, 8, 1], false, 0x01, 0x84);
++        let container = deserialized_compute_container(&wave64, &pipeline_meta, &code, &meta).unwrap();
++        let c = crate::Container::parse(&container).unwrap();
++        let p = fspx_program(c.part(crate::FourCC::ACCC).unwrap().data).unwrap();
++        assert_eq!((p.wave64, p.vgprs), (true, 8));
++        assert_eq!(p.io, StageIo::Cs(ComputeIo { rsrc2: 0x84, threads: [8, 8, 1] }));
++
++        let refused = |packet: &[u8], code: &[u8], meta: &[u8]| {
++            deserialized_compute_container(packet, &pipeline_meta, code, meta).is_err()
++        };
++        assert!(refused(&packet[..0x18], &code, &meta), "packet size");
++        let other = linked_code([HASH[0] ^ 0x0100_0000, HASH[1], HASH[2], HASH[3]], &[0xBE89_0380]);
++        assert!(refused(&packet, &other, &meta), "another program's code");
++        assert!(refused(&packet, &code[..code.len() - 4], &meta), "code size");
++        assert!(refused(&packet, &code, &meta[..meta.len() - FSPX_RECORD]), "metadata size");
++        for (at, what) in [(0, "tag"), (4, "size"), (8, "code dwords"), (0x14, "mark"), (0x16, "count")] {
++            let mut bad = meta.clone();
++            bad[at] ^= 1;
++            assert!(refused(&packet, &code, &bad), "{what}");
++        }
++        let mut unhashed = meta.clone();
++        let last = unhashed.len() - FSPX_RECORD;
++        unhashed[last] = 0x42;
++        assert!(refused(&packet, &code, &unhashed), "no hash");
++        // Graphics metadata is not compute metadata.
++        let linked = linked_meta(&code, &[table_record(13, 0, 4)], HASH);
++        assert!(refused(&packet, &code, &linked), "linked metadata");
++    }
++
++    /// Every compute description dumped (`.agente/pso-dump`) makes a
++    /// container whose program has the packet's group size and wave size.
++    #[test]
++    fn dumped_compute_descriptions_make_containers() {
++        for d in dumped::descriptions_of("218") {
++            let Some(container) = dumped::compute(&d) else {
++                continue;
++            };
++            let container = container.unwrap_or_else(|e| panic!("{d}: {e}"));
++            let packet = dumped::block_of("218", &d, 1).unwrap();
++            let c = crate::Container::parse(&container).unwrap();
++            let p = fspx_program(c.part(crate::FourCC::ACCC).unwrap().data).unwrap();
++            let StageIo::Cs(cs) = &p.io else { panic!("{d}: not compute") };
++            let threads: Vec<u32> = (0..3).map(|i| u32::from(u16_at(&packet, 0xc + 2 * i).unwrap())).collect();
++            assert_eq!(cs.threads[..], threads[..], "{d}");
++            assert_eq!(p.wave64, u32_at(&packet, 0x10).unwrap() & 0x10_0000 == 0, "{d}");
++            assert!(cs.threads.iter().product::<u32>() > 0, "{d}");
++        }
++    }
++
++    #[test]
++    fn linked_programs_are_checked_against_their_metadata() {
++        // s_mov_b32 s9, 0 before the end.
++        let code = linked_code(HASH, &[0xBE89_0380]);
++        let records = [table_record(13, 0, 4), table_record(0, 0x10, 8)];
++        let meta = linked_meta(&code, &records, HASH);
++        let p = linked_program(HwStage::Ps, &code, &meta, 3, true).unwrap();
++        assert_eq!((p.stage, p.wave64, p.vgprs), (HwStage::Ps, true, 16));
++        assert_eq!(p.io, StageIo::Linked(LinkedIo::default()));
++        assert_eq!(p.code, code);
++        assert_eq!(
++            p.layout,
++            [RootParam {
++                root: RootType::Table,
++                table_offset_dwords: 0,
++                sgprs: 1,
++                base_register: 13,
++                user_data: 8,
++                slot: 0
++            }]
++        );
++        let used: Vec<_> = p.used.iter().map(|u| (u.lower_bound, u.table_offset_dwords, u.dwords)).collect();
++        assert_eq!(used, [(13, 0, 4), (0, 0x10, 8)]);
++        // Granules of 8 VGPRs in 32-lane waves.
++        assert_eq!(linked_program(HwStage::Vs, &code, &meta, 5, false).unwrap().vgprs, 48);
++
++        let refused = |code: &[u8], meta: &[u8]| linked_program(HwStage::Vs, code, meta, 5, false).is_err();
++        assert!(linked_program(HwStage::Cs, &code, &meta, 5, false).is_err(), "stage");
++        let other = linked_code([HASH[0] ^ 0x0100_0000, HASH[1], HASH[2], HASH[3]], &[0xBE89_0380]);
++        assert!(refused(&other, &meta), "another program's code");
++        assert!(refused(&code[..code.len() - 4], &meta), "code size");
++        assert!(refused(&code, &meta[..meta.len() - FSPX_RECORD]), "metadata size");
++        for (at, what) in [(0, "tag"), (4, "size"), (8, "code dwords"), (0xc, "mark"), (0xe, "count")] {
++            let mut bad = meta.clone();
++            bad[at] ^= 1;
++            assert!(refused(&code, &bad), "{what}");
++        }
++        // The hash record must be the last one.
++        let mut unhashed = meta.clone();
++        let last = unhashed.len() - FSPX_RECORD;
++        unhashed[last] = 0x42;
++        assert!(refused(&code, &unhashed), "no hash");
++    }
++
++    #[test]
++    fn linked_containers_give_their_program_back() {
++        let code = linked_code(HASH, &[0xBE89_0380]);
++        let meta = linked_meta(&code, &[table_record(13, 0, 4)], HASH);
++        let io = LinkedIo {
++            inputs: vec![InputElement {
++                name: "COLOR".into(),
++                index: 1,
++                format: 30,
++                slot: 2,
++                offset: 8,
++                per_instance: true,
++                step_rate: 1,
++            }],
++            input_ena: 2,
++            col_format: 4,
++            input_cntl: vec![0, 0x401],
++            rsrc2: 0x14,
++        };
++        // A sampler the metadata declares and no record places comes from
++        // the sampler heap, whose base is the last of the 12 user SGPRs.
++        let mut constant = table_record(500, 0, 4);
++        constant[4..6].copy_from_slice(&[2, 0]);
++        constant[21..23].copy_from_slice(&[9, 1]);
++        let mut sampler = [0u8; FSPX_RECORD];
++        sampler[0] = 0x42;
++        sampler[8..11].copy_from_slice(&[2, 3, 14]);
++        let picked = linked_meta(&code, &[table_record(2, 0, 8), constant, sampler], HASH);
++        let heap = LinkedIo {
++            rsrc2: 0x18,
++            ..io.clone()
++        };
++        let container = linked_container(HwStage::Ps, &code, &picked, 3, true, &heap).unwrap();
++        let c = crate::Container::parse(&container).unwrap();
++        let p = &native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap()[0];
++        let layout: Vec<_> = p.layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect();
++        // (the constants run up to it)
++        assert_eq!(
++            layout,
++            [(RootType::Table, 8, 1), (RootType::Constants, 9, 2), (RootType::SamplerHeap, 11, 1)]
++        );
++        // With ten user SGPRs the constant would lie where the heap's base is.
++        assert!(linked_container(HwStage::Ps, &code, &picked, 3, true, &io).is_err());
++        // Nor is a container made of blocks that are not one program.
++        assert!(linked_container(HwStage::Ps, &code[4..], &meta, 3, true, &io).is_err());
++
++        for (stage, wave64) in [(HwStage::Vs, false), (HwStage::Ps, true)] {
++            let container = linked_container(stage, &code, &meta, 3, wave64, &io).unwrap();
++            let c = crate::Container::parse(&container).unwrap();
++            let part = c.part(crate::FourCC::ACCC).unwrap();
++            let mut expected = linked_program(stage, &code, &meta, 3, wave64).unwrap();
++            expected.io = StageIo::Linked(io.clone());
++            assert_eq!(native_programs(part.data).unwrap(), [expected]);
++            // What the part holds is checked as the blocks were.
++            let mut other = part.data.to_vec();
++            let hash = other.len() - FSPX_RECORD + 4;
++            other[hash] ^= 1;
++            assert!(native_programs(&other).is_err(), "hash");
++            assert!(native_programs(&part.data[..part.data.len() - 4]).is_err(), "size");
++        }
++    }
++
++    /// A register image of a vertex plus pixel pipeline with `cntl` as its
++    /// pixel input controls.
++    fn register_image(cntl: &[u32]) -> Vec<u8> {
++        let size = 4 * (REGS_LAST_HEAD + cntl.len().next_multiple_of(2) + REGS_LAST_TAIL);
++        let mut image = vec![0u8; REGS_LAST + size];
++        let mut put = |at: usize, v: u32| image[at..at + 4].copy_from_slice(&v.to_le_bytes());
++        put(REGS_SECTION, ((REGS_LAST - REGS_SECTION_BASE) | size << 16) as u32);
++        put(REGS_VS_RSRC1, 0x082C_0345);
++        put(REGS_PS_RSRC1, 0x022C_C343);
++        put(REGS_PS_RSRC1 + 4, 0x14);
++        put(REGS_PS_INPUT_ENA, 2);
++        put(REGS_PS_IN_CONTROL, cntl.len() as u32);
++        put(REGS_COL_FORMAT, 4);
++        put(REGS_DEPTH_CONTROL, 0x0070_07F0);
++        put(REGS_BLEND + 4, 0xE504_0504);
++        for (k, &c) in cntl.iter().enumerate() {
++            put(REGS_LAST + 4 * (REGS_LAST_HEAD + k), c);
++        }
++        image
++    }
++
++    #[test]
++    fn register_images_give_the_stage_registers_and_input_controls() {
++        for cntl in [&[][..], &[0, 1], &[0, 1, 0x402]] {
++            let image = register_image(cntl);
++            let r = GraphicsRegs::parse(&image).unwrap();
++            assert_eq!(r.ps_input_cntl, cntl);
++            assert_eq!((r.vs_rsrc1, r.ps_rsrc1, r.ps_rsrc2), (0x082C_0345, 0x022C_C343, 0x14));
++            assert_eq!((r.ps_input_ena, r.col_format, r.db_depth_control), (2, 4, 0x0070_07F0));
++            assert_eq!(r.blend[..2], [0, 0xE504_0504]);
++            assert!(r.ps_wave64());
++            assert_eq!(r.num_interp() as usize, cntl.len());
++        }
++        // 0x17c bytes without interpolants, 0x184 with two, 0x18c with three.
++        let sizes = [0, 2, 3].map(|n| register_image(&vec![0; n]).len());
++        assert_eq!(sizes, [0x17c, 0x184, 0x18c]);
++
++        let image = register_image(&[0, 1]);
++        let mut wide = image.clone();
++        wide[REGS_PS_IN_CONTROL + 1] = 0x80;
++        assert!(!GraphicsRegs::parse(&wide).unwrap().ps_wave64());
++        let mut more = image.clone();
++        more[REGS_PS_IN_CONTROL] = 5;
++        assert!(GraphicsRegs::parse(&more).is_err(), "interpolant count");
++        let mut elsewhere = image.clone();
++        elsewhere[REGS_SECTION] += 4;
++        assert!(GraphicsRegs::parse(&elsewhere).is_err(), "another layout");
++        assert!(GraphicsRegs::parse(&image[..image.len() - 4]).is_err(), "size");
++        assert!(GraphicsRegs::parse(&[0; 16]).is_err());
++    }
++
++    /// A formats and input layout block with `elements` as (name, semantic
++    /// index, format, byte offset), one render target and triangles.
++    fn layout_block(elements: &[(&str, u32, u32, u32)]) -> Vec<u8> {
++        let mut block = vec![0u8; LAYOUT_ELEMENTS];
++        block[LAYOUT_TARGET_FORMATS] = 28;
++        block[LAYOUT_SAMPLE_MASK..][..4].copy_from_slice(&[0xFF; 4]);
++        block[LAYOUT_DEPTH_FORMAT..][..3].copy_from_slice(&[55, 1, 3]);
++        block[LAYOUT_ELEMENT_COUNT] = elements.len() as u8;
++        for &(name, index, format, offset) in elements {
++            block.extend((name.len() as u32 + 1).to_le_bytes());
++            block.extend(name.as_bytes());
++            block.push(0);
++            block.extend(words(&[index, format, 0, offset, 0, 0]));
++        }
++        let size = (block.len() - LAYOUT_ELEMENT_COUNT) as u32;
++        block[LAYOUT_ELEMENTS_SIZE..][..4].copy_from_slice(&size.to_le_bytes());
++        block.resize(block.len().next_multiple_of(4), 0);
++        block
++    }
++
++    #[test]
++    fn layout_blocks_give_formats_and_unaligned_elements() {
++        let block = layout_block(&[("POSITION", 0, 16, 0), ("COLOR", 1, 30, 8)]);
++        // 37 and 34 bytes of elements: one byte of padding.
++        assert_eq!(block.len(), LAYOUT_ELEMENTS + 72);
++        let l = InputLayout::parse(&block).unwrap();
++        assert_eq!((l.target_formats[0], l.depth_format, l.targets, l.topology), (28, 55, 1, 3));
++        assert_eq!(l.sample_mask, u32::MAX);
++        let element = |name: &str, index, format, offset| InputElement {
++            name: name.into(),
++            index,
++            format,
++            slot: 0,
++            offset,
++            per_instance: false,
++            step_rate: 0,
++        };
++        assert_eq!(l.elements, [element("POSITION", 0, 16, 0), element("COLOR", 1, 30, 8)]);
++        assert!(InputLayout::parse(&layout_block(&[])).unwrap().elements.is_empty());
++
++        assert!(InputLayout::parse(&block[..block.len() - 4]).is_err(), "size");
++        let mut count = block.clone();
++        count[LAYOUT_ELEMENT_COUNT] = 3;
++        assert!(InputLayout::parse(&count).is_err(), "count");
++        let mut name = block.clone();
++        name[LAYOUT_ELEMENTS] = 4;
++        assert!(InputLayout::parse(&name).is_err(), "name length");
++        assert!(InputLayout::parse(&[0; 8]).is_err());
++    }
++
++    /// Every description a run dumped (`.agente/pso-dump`): its blocks are
++    /// what the parsers say they are, or it is of the one shape they refuse.
++    #[test]
++    fn dumped_descriptions_parse() {
++        for d in dumped::descriptions() {
++            let (Some(image), Some(block)) = (dumped::block(&d, 1), dumped::block(&d, 3)) else {
++                continue;
++            };
++            let layout = InputLayout::parse(&block).unwrap_or_else(|e| panic!("{d}: layout: {e}"));
++            // One format byte per render target (one description has five).
++            let set = layout.target_formats.iter().take_while(|&&f| f != 0).count();
++            assert_eq!(set, usize::from(layout.targets), "{d}: {:?}", layout.target_formats);
++            assert!(layout.target_formats[set..].iter().all(|&f| f == 0), "{d}");
++            let vs = dumped::block(&d, 9).zip(dumped::block(&d, 11));
++            let Some((vs_code, vs_meta)) = vs else {
++                // No vertex program: another geometry stage's registers come
++                // first in the image.
++                assert!(GraphicsRegs::parse(&image).is_err(), "{d}");
++                continue;
++            };
++            let regs = GraphicsRegs::parse(&image).unwrap_or_else(|e| panic!("{d}: registers: {e}"));
++            let vs = linked_program(HwStage::Vs, &vs_code, &vs_meta, regs.vs_rsrc1, false)
++                .unwrap_or_else(|e| panic!("{d}: vertex program: {e}"));
++            assert!(matches!(vs.io, StageIo::Linked(_)));
++            match dumped::block(&d, 5).zip(dumped::block(&d, 7)) {
++                Some((code, meta)) => {
++                    let ps = linked_program(HwStage::Ps, &code, &meta, regs.ps_rsrc1, regs.ps_wave64())
++                        .unwrap_or_else(|e| panic!("{d}: pixel program: {e}"));
++                    assert_eq!(ps.stage, HwStage::Ps);
++                    // The blocks are not interchangeable: the hash tells.
++                    assert!(linked_program(HwStage::Ps, &code, &vs_meta, regs.ps_rsrc1, true).is_err());
++                    // Each interpolant reads the parameter of its own
++                    // number; some are flat (bit 10), nothing else is set.
++                    let own = regs.ps_input_cntl.iter().enumerate().all(|(k, &c)| c & !0x400 == k as u32);
++                    assert!(own, "{d}: {:x?}", regs.ps_input_cntl);
++                }
++                None => {
++                    assert_eq!((regs.ps_rsrc1, regs.col_format, regs.num_interp()), (0, 0, 0), "{d}");
++                    assert_eq!(layout.targets, 0, "{d}");
++                }
++            }
++        }
++    }
++
++    /// The first description's layout: the three elements its vertex
++    /// program loads.
++    #[test]
++    fn dumped_layout_has_the_fetched_elements() {
++        let Some(block) = dumped::block("00001", 3) else {
++            return;
++        };
++        let l = InputLayout::parse(&block).unwrap();
++        let elements: Vec<_> = l.elements.iter().map(|e| (e.name.as_str(), e.format, e.slot, e.offset)).collect();
++        assert_eq!(elements, [("POSITION", 6, 0, 0), ("COLOR", 28, 0, 12), ("TEXCOORD", 16, 0, 16)]);
++        assert_eq!((l.targets, l.target_formats[0], l.topology), (1, 28, 3));
++    }
++
+     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+     const PS_CODE: [u8; 4] = [9, 10, 11, 12];
+     const VGPRS: u32 = 28;
+diff --git a/crates/victory-shader/src/resource.rs b/crates/victory-shader/src/resource.rs
+index 835c067d..e72c1fdb 100644
+--- a/crates/victory-shader/src/resource.rs
++++ b/crates/victory-shader/src/resource.rs
+@@ -21,8 +21,9 @@ use crate::structure::{Bool, LaneExit, Meets, Structured};
+ /// An instruction: block and index in [`crate::ir::Block::insts`].
+ pub type Site = (usize, usize);
+ 
+-/// A byte address: a root parameter's, plus a constant and at most one
+-/// value the program computes (an index times a stride, say).
++/// A byte address: a root parameter's, plus a constant and at most two
++/// values the program computes (an index times a stride, say; a second in
++/// the instruction's offset register, P.4's programs).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Address {
+     /// Index into the layout, or [`CODE`].
+@@ -31,6 +32,10 @@ pub struct Address {
+     /// descriptor's address).
+     pub offset: u32,
+     pub dynamic: Option<Value>,
++    /// A second computed term, added to [`Address::dynamic`]'s (only with
++    /// it set): the code added an offset register to an address that had
++    /// one already.
++    pub dynamic2: Option<Value>,
+ }
+ 
+ /// [`Address::param`] of the program's own code: a constant table the
+@@ -617,6 +622,9 @@ impl<'a> Tracer<'a> {
+         if base.root != RootType::Table {
+             return None;
+         }
++        if address.dynamic2.is_some() {
++            return None;
++        }
+         let dynamic = address.dynamic?;
+         let (input, shift) = match self.sop2(dynamic, &["s_lshl_b32"]) {
+             Some((_, [Term::Value(input), Term::Const(shift)])) => (input, (shift & 31) as u8),
+@@ -881,6 +889,7 @@ impl<'a> Tracer<'a> {
+                 param: MEMORY,
+                 offset: 0,
+                 dynamic: None,
++                dynamic2: None,
+             })
+         } else {
+             Err(why)
+@@ -945,9 +954,9 @@ impl<'a> Tracer<'a> {
+             _ => hi,
+         };
+         let s = self.sum(lo);
+-        if s.dynamic.is_some() && extra.dynamic.is_some() {
+-            return Err("an address with two computed terms");
+-        }
++        // Two computed terms (one in the address registers, one in the
++        // offset register): both kept, added where the address is used.
++        let second = if s.dynamic.is_some() { extra.dynamic } else { None };
+         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
+         if let Some(pc) = self.getpc(base) {
+             // A table in the code: the base is the next instruction's offset.
+@@ -963,12 +972,25 @@ impl<'a> Tracer<'a> {
+                 param: CODE,
+                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
+                 dynamic: s.dynamic.or(extra.dynamic),
++                dynamic2: second,
+             });
+         }
+-        let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
+-        let (param, _) = self
+-            .param_of(reg)
+-            .ok_or("an address not from a root parameter")?;
++        let why = std::env::var_os("VICTORY_WHY_ADDRESS").is_some();
++        let Some(reg) = self.inputs[base.0 as usize] else {
++            if why {
++                eprintln!(
++                    "WHY-ADDRESS base made by {}",
++                    self.def(base).map_or("?".to_owned(), |i| i.name().to_owned())
++                );
++            }
++            return Err("an address not from a root parameter");
++        };
++        let Some((param, _)) = self.param_of(reg) else {
++            if why {
++                eprintln!("WHY-ADDRESS input register {reg:?} is no root parameter's");
++            }
++            return Err("an address not from a root parameter");
++        };
+         let high = match self.layout[param].root {
+             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
+             RootType::Descriptor => {
+@@ -990,6 +1012,7 @@ impl<'a> Tracer<'a> {
+             param,
+             offset: s.offset.wrapping_add(extra.offset),
+             dynamic: s.dynamic.or(extra.dynamic),
++            dynamic2: second,
+         })
+     }
+ 
+@@ -1073,7 +1096,25 @@ impl<'a> Tracer<'a> {
+         match self.def(v).map(|i| i.name()) {
+             Some(n) if n.starts_with("s_load_") => "an address loaded from memory",
+             None => "an address from a phi",
+-            _ => "an address not from a root parameter",
++            _ => {
++                if std::env::var_os("VICTORY_WHY_ADDRESS").is_some() {
++                    let inst = self.def(v);
++                    let leaves: Vec<String> = self
++                        .leaves(v)
++                        .map(|l| match (self.def(l), self.inputs[l.0 as usize]) {
++                            (_, Some(r)) => format!("input {r:?}"),
++                            (Some(i), None) => i.name().to_owned(),
++                            (None, None) => "phi".to_owned(),
++                        })
++                        .collect();
++                    eprintln!(
++                        "WHY-ADDRESS made by {} from leaves [{}]",
++                        inst.map_or("?", |i| i.name()),
++                        leaves.join(", ")
++                    );
++                }
++                "an address not from a root parameter"
++            }
+         }
+     }
+ 
+@@ -1142,6 +1183,11 @@ impl<'a> Tracer<'a> {
+         joins: &mut Vec<usize>,
+         known: &mut Known,
+     ) -> Result<Source, &'static str> {
++        // Words that went through XOR chains that cancel out (the console
++        // compiler swaps registers with `s_xor_b32` three times): the word
++        // they come back to.
++        let unxored: Vec<Term> = words.iter().map(|&w| self.bfm_folded(self.xor_cancelled(w))).collect();
++        let words = &unxored[..];
+         if let Some(source) = self.phi(words, joins, known)? {
+             return Ok(source);
+         }
+@@ -1178,6 +1224,9 @@ impl<'a> Tracer<'a> {
+         if let Some(source) = self.loaded(words) {
+             return Ok(source);
+         }
++        if let Some(source) = self.raw_view_of_loaded(words) {
++            return Ok(source);
++        }
+         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
+             let (mut hi, mut bits) = (hi, 0);
+             while let Term::Value(v) = hi
+@@ -1542,7 +1591,11 @@ impl<'a> Tracer<'a> {
+         self.read_first_lane.set(true);
+         let address = self.smem_address(inst, base, *offset, soffset);
+         self.read_first_lane.set(false);
+-        match self.origin(address.ok()?.dynamic?) {
++        let address = address.ok()?;
++        if address.dynamic2.is_some() {
++            return None;
++        }
++        match self.origin(address.dynamic?) {
+             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
+             _ => None,
+         }
+@@ -1752,7 +1805,7 @@ impl<'a> Tracer<'a> {
+             self.runs(site, known)?;
+             let a = address(site)?;
+             let want = a0.offset.wrapping_add(4 * (first + k) as u32);
+-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
++            if (a.param, a.dynamic, a.dynamic2) != (a0.param, a0.dynamic, a0.dynamic2)
+                 || a.offset.wrapping_add(4 * dword as u32) != want
+             {
+                 return Err("a descriptor read from the first lane of loads that do not line up");
+@@ -2113,6 +2166,143 @@ impl<'a> Tracer<'a> {
+         Ok(out)
+     }
+ 
++    /// `w` with the XOR chains it went through cancelled: when the leaves of
++    /// its `s_xor_b32` tree (values not made by `s_xor_b32`, and constants)
++    /// leave one value an odd number of times and constants that XOR to 0,
++    /// that value; otherwise `w` itself.
++    fn xor_cancelled(&self, w: Term) -> Term {
++        let Term::Value(v) = w else {
++            return w;
++        };
++        if self.xor_operands(v).is_none() {
++            return w;
++        }
++        let mut odd: Vec<Value> = Vec::new();
++        let mut constant = 0u32;
++        let mut stack = vec![(Term::Value(v), 0u8)];
++        while let Some((t, depth)) = stack.pop() {
++            match t {
++                Term::Const(c) => constant ^= c,
++                Term::Value(x) => match self.xor_operands(x) {
++                    Some([a, b]) if depth < 8 => {
++                        stack.push((a, depth + 1));
++                        stack.push((b, depth + 1));
++                    }
++                    Some(_) => return w,
++                    None => match odd.iter().position(|&y| y == x) {
++                        Some(i) => {
++                            odd.swap_remove(i);
++                        }
++                        None => odd.push(x),
++                    },
++                },
++            }
++        }
++        match (odd.as_slice(), constant) {
++            ([one], 0) => Term::Value(*one),
++            _ => w,
++        }
++    }
++
++    /// `w` as a constant when `s_bfm_b32` / `s_bfm_b64` made it from
++    /// constants (`((1 << width) - 1) << offset`; for the 64-bit form, the
++    /// half `w` is): the console compiler builds immediate samplers' words so
++    /// (`s_bfm_b64 s[88:89], 2, 54`). Otherwise `w`.
++    fn bfm_folded(&self, w: Term) -> Term {
++        let Term::Value(v) = w else {
++            return w;
++        };
++        let Some(inst) = self.def(v) else {
++            return w;
++        };
++        let wide = match inst.name() {
++            "s_bfm_b32" => false,
++            "s_bfm_b64" => true,
++            _ => return w,
++        };
++        let Some(half) = inst.writes.iter().position(|x| x.1 == v) else {
++            return w;
++        };
++        let Fields::Sop { src, .. } = &inst.fields else {
++            return w;
++        };
++        let k = |o: Option<&Operand>| match o.and_then(|o| self.term(inst, o)) {
++            Some(Term::Const(c)) => Some(c),
++            _ => None,
++        };
++        let (Some(width), Some(offset)) = (k(src.first()), k(src.get(1))) else {
++            return w;
++        };
++        let value: u64 = if wide {
++            let (width, offset) = (width & 63, offset & 63);
++            let mask = if width == 0 { 0 } else { u64::MAX >> (64 - width) };
++            mask << offset
++        } else {
++            let (width, offset) = (width & 31, offset & 31);
++            let mask = if width == 0 { 0 } else { u32::MAX >> (32 - width) };
++            u64::from(mask << offset)
++        };
++        Term::Const(if half == 0 { value as u32 } else { (value >> 32) as u32 })
++    }
++
++    /// The operands of the XOR that made `v`: an `s_xor_b32`'s, or for each
++    /// half of an `s_xor_b64` the same half of its two operands.
++    fn xor_operands(&self, v: Value) -> Option<[Term; 2]> {
++        if let Some((_, ops)) = self.sop2(v, &["s_xor_b32"]) {
++            return Some(ops);
++        }
++        let inst = self.def(v)?;
++        if inst.name() != "s_xor_b64" {
++            return None;
++        }
++        let half = inst.writes.iter().position(|w| w.1 == v)? as u8;
++        let Fields::Sop { src, .. } = &inst.fields else {
++            return None;
++        };
++        let op = |o: &Operand| match *o {
++            Operand::Scalar { code, .. } if code != NULL => Some(self.origin(inst.read(Reg::S(code + half))?)),
++            Operand::Scalar { .. } => Some(Term::Const(0)),
++            // A 64-bit constant: its low dword, 0 (or all ones, sign) above.
++            Operand::Const(c) => inline(c).map(|k| Term::Const(if half == 0 { k } else if (k as i32) < 0 { u32::MAX } else { 0 })),
++            Operand::Literal(x) => Some(Term::Const(if half == 0 { x } else { 0 })),
++            _ => None,
++        };
++        Some([op(src.first()?)?, op(src.get(1)?)?])
++    }
++
++    /// A loaded buffer descriptor made into a byte-address (raw) view of the
++    /// same buffer: `[d0, d1 & 0xc000ffff, d2 * n, (d3 & m) | 0x30000000]`
++    /// (the stride cleared, the record count in bytes, OOB_SELECT raw), all
++    /// from one scalar load `d0..d3`. The title's own compute programs (P.4,
++    /// device method 0x218: 975 of them) read structured buffers so. The
++    /// source is the loaded descriptor: accesses without an index are raw
++    /// already, at the byte offset, whatever the stride (the record count
++    /// only bounds them).
++    fn raw_view_of_loaded(&self, words: &[Term]) -> Option<Source> {
++        let [Term::Value(d0), Term::Value(w1), Term::Value(w2), Term::Value(w3)] = *words else {
++            return None;
++        };
++        // `op(value, constant)` either way round: the value.
++        let with = |v: Value, name: &str, k: Option<u32>| -> Option<Value> {
++            let (_, [a, b]) = self.sop2(v, &[name])?;
++            match (a, b, k) {
++                (Term::Value(x), Term::Const(c), Some(k)) | (Term::Const(c), Term::Value(x), Some(k)) if c == k => Some(x),
++                (Term::Value(x), _, None) | (_, Term::Value(x), None) => Some(x),
++                _ => None,
++            }
++        };
++        let d1 = with(w1, "s_and_b32", Some(0xc000_ffff))?;
++        let d3_masked = with(w3, "s_or_b32", Some(0x3000_0000))?;
++        let d3 = with(d3_masked, "s_and_b32", None).unwrap_or(d3_masked);
++        // The record count: one factor is dword 2 of the same load.
++        let (_, [a, b]) = self.sop2(w2, &["s_mul_i32"])?;
++        let source = |d2: Value| self.loaded(&[Term::Value(d0), Term::Value(d1), Term::Value(d2), Term::Value(d3)]);
++        [a, b].into_iter().find_map(|t| match t {
++            Term::Value(d2) => source(d2),
++            Term::Const(_) => None,
++        })
++    }
++
+     /// Consecutive dwords of one scalar load.
+     fn loaded(&self, words: &[Term]) -> Option<Source> {
+         let Term::Value(v0) = words[0] else {
+@@ -2467,6 +2657,7 @@ pub(crate) mod tests {
+             param,
+             offset,
+             dynamic: None,
++            dynamic2: None,
+         }
+     }
+ 
+diff --git a/crates/victory-shader/src/spill.rs b/crates/victory-shader/src/spill.rs
+index a0feb6ae..54a4c0ec 100644
+--- a/crates/victory-shader/src/spill.rs
++++ b/crates/victory-shader/src/spill.rs
+@@ -25,10 +25,12 @@ use crate::native::{HwStage, NativeProgram, StageIo};
+ const FIRST: u32 = 16;
+ 
+ /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
+-/// of a spilled user-data table rewritten ([`user_data`]).
++/// of a spilled user-data table rewritten ([`user_data`]), and those of a
++/// linked vertex program's inlined vertex fetch ([`crate::linked::fetch`]).
+ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
+     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+     user_data(&mut p, native);
++    crate::linked::fetch(&mut p, native)?;
+     Ok(p)
+ }
+ 

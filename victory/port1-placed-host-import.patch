@@ -1,0 +1,46 @@
+diff --git a/crates/victory-gpu/src/port.rs b/crates/victory-gpu/src/port.rs
+index 8e6ab80..8a2f4f1 100644
+--- a/crates/victory-gpu/src/port.rs
++++ b/crates/victory-gpu/src/port.rs
+@@ -190,6 +190,24 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
+     if first > at || first + bytes < end || offset % K64 != 0 {
+         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
+     }
++    if placed_host_import() {
++        // The title's own addresses: the host makes the pages there memory
++        // of its driver's, so a view of ours would show the old ones.
++        if !committed(first as usize, bytes as usize) {
++            return Err((4, "pages of the stretch are not committed".to_owned()));
++        }
++        return match crate::inplace::open(device, crate::inplace::From::Part(first as usize, bytes as usize)) {
++            Ok(heap) => {
++                tracing::info!(
++                    start = format_args!("{first:#x}"),
++                    bytes,
++                    "renderer port 1: a stretch of the title's graphics memory opened as a host heap where the title has it (WINE_VK_PLACED_HOST_IMPORT)"
++                );
++                Ok(Region { start: first, end: first + bytes, heap })
++            }
++            Err(e) => Err((5, format!("refused by the host: {e}"))),
++        };
++    }
+     // SAFETY: the section of a view the title has; the runtime keeps its
+     // handle open while a view of it is there, and the range is inside it.
+     let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+@@ -225,6 +243,16 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
+     }
+ }
+ 
++/// Whether the host makes a heap opened from an address memory of its
++/// driver's at that address (Wine with `WINE_VK_PLACED_HOST_IMPORT=1`, see
++/// ~/nixcfg/victory/wine-vulkan-placed-host-import.patch) instead of
++/// reading the pages there: then the heap must be opened on the title's own
++/// addresses. Wine passes its environment on.
++fn placed_host_import() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("WINE_VK_PLACED_HOST_IMPORT").is_ok_and(|v| v.trim() == "1"))
++}
++
+ /// Whether every page of `[at, at + len)` is committed.
+ fn committed(at: usize, len: usize) -> bool {
+     let mut here = at;

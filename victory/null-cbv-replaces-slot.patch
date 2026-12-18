@@ -1,0 +1,63 @@
+From cc349bdc62446854f2af551a331e3aaf80b8120f Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sat, 28 Nov 2026 23:27:26 +0100
+Subject: [PATCH] descriptors: a null CBV replaces the slot's old view (port of
+ triippywhale 0de9b5bb)
+
+---
+ crates/victory-gpu/src/descriptor.rs      | 11 +++++++----
+ crates/victory-gpu/src/descriptor/host.rs |  2 ++
+ crates/victory-gpu/src/draw.rs            |  2 +-
+ 3 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 30316538..ad903407 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1536,10 +1536,13 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
+ 
+ /// Device method.
+ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+-    if let Some([lo, hi, size, _]) = words(desc) {
+-        let address = u64::from(lo) | u64::from(hi) << 32;
+-        record(handle, View::Constant(address, size));
+-    }
++    // A null CBV (no desc) replaces the slot's old view instead of leaving it:
++    // a shader reading a constant buffer from a slot that still held a texture
++    // read the texture's bits as an address (the QA's UNIFORM_BUFFER-found-
++    // SAMPLED_IMAGE mismatch). From triippywhale 0de9b5bb.
++    let [lo, hi, size, _] = words(desc).unwrap_or_default();
++    let address = u64::from(lo) | u64::from(hi) << 32;
++    record(handle, View::Constant(address, size));
+ }
+ 
+ /// Device method.
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 6de24b52..cffd7363 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -4333,6 +4333,8 @@ fn make_twinned(
+     let host = host()?;
+     let device = &host.device;
+     match view {
++        // A null CBV: the caller writes a typed null for it (`null_for`).
++        View::Constant(0, _) => None,
+         &View::Constant(address, size) => {
+             let shadow = crate::shadow::find(address, u64::from(size))?;
+             let gpu = shadow.gpu(address);
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index c2556254..1111b342 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3757,7 +3757,7 @@ impl State {
+                 }
+                 let used = group.entry(k);
+                 match crate::descriptor::view(table + u64::from(k) * 32) {
+-                    Some(View::Constant(address, size)) => {
++                    Some(View::Constant(address, size)) if address != 0 => {
+                         // Renderer port 5: title memory in place is the
+                         // card's to read where it is; nothing is copied.
+                         if crate::port_cbv::in_place_on() {
+-- 
+2.56.0
+

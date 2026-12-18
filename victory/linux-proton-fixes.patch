@@ -1,0 +1,1032 @@
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index decee543..db71585e 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -199,7 +199,7 @@ fn shade() -> [f32; 2] {
+ }
+ 
+ const SOURCE: &str = r#"
+-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
++#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+ #define CX 64
+ #define CY 36
+ #define CELLS (CX * CY)
+@@ -210,6 +210,8 @@ cbuffer Set : register(b0) {
+     float near; float tan_y; uint width; uint height;
+     float follow; float most; float air; uint probe;
+     float jump; float fresh; float dt;
++    // The image's depth (3D, the air); its width and height are above.
++    uint slices;
+ };
+ Texture2D<float> depth : register(t0);
+ // Cells: the light they send out (then, at CELLS, the slow mean), from
+@@ -235,13 +237,13 @@ RWTexture2D<float3> radiance : register(u0);
+ [RootSignature(RS)]
+ [numthreads(8, 4, 1)]
+ void keep(uint3 at : SV_DispatchThreadID) {
+-    uint w, h;
+-    radiance.GetDimensions(w, h);
++    // Not GetDimensions: Wine's HLSL compiler has none on a writable texture.
++    uint w = width, h = height;
+     float3 sum = 0;
+     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
+         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+         float3 c = max(radiance[p], 0.0);
+-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
++        c = (c.x != c.x || c.y != c.y || c.z != c.z) ? 0.0 : c;
+         // Lamps and glints count, but not for everything.
+         sum += c / max(1.0, dot(c, LUMA) / 20.0);
+     }
+@@ -316,8 +318,7 @@ RWTexture3D<float3> scattered : register(u0);
+ [RootSignature(RS)]
+ [numthreads(8, 8, 2)]
+ void clear_air(uint3 at : SV_DispatchThreadID) {
+-    uint w, h, d;
+-    scattered.GetDimensions(w, h, d);
++    uint w = width, h = height, d = slices;
+     if (at.x >= w || at.y >= h || at.z >= d) return;
+     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+     uint at0 = (q.y * PX + q.x) * 3;
+@@ -418,11 +419,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     float3 written = max(was, found);
+     light[p] = pack(written);
+     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
++#ifdef STATS
+         uint ignored;
+         stats.InterlockedAdd(0, 1, ignored);
+         stats.InterlockedAdd(4, uint(min(left, 1000.0) * 256.0), ignored);
+         stats.InterlockedAdd(8, uint(min(dot(found, LUMA), 1000.0) * 256.0), ignored);
+         stats.InterlockedAdd(12, uint(min(dot(written, LUMA), 1000.0) * 256.0), ignored);
++#endif
+     }
+ }
+ #endif
+@@ -456,10 +459,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+     let mut root: Option<ID3D12RootSignature> = None;
+     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+-        // SAFETY: the root signature is inside the shader; plain creations.
++        // SAFETY: plain creations.
+         unsafe {
+             if root.is_none() {
+-                root = Some(device.CreateRootSignature(0, &code)?);
++                // Not the blob: under Wine the host refuses the signature
++                // inside it (E_FAIL), while a description read from the
++                // source's `RS` and serialized here works, as the title's
++                // own signatures do. Every pass shares it.
++                root = Some(crate::rootstring::make(device, SOURCE)?);
+             }
+             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+@@ -563,7 +570,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     list.keep(&pass.stats);
+     let [strength, radius] = shade();
+     let floats = [level, constant, strength, radius, 0.1, 0.45];
+-    let mut words = [0u32; 15];
++    let mut words = [0u32; 16];
+     for (to, v) in words.iter_mut().zip(floats) {
+         *to = v.to_bits();
+     }
+@@ -576,6 +583,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
+     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
+     words[14] = (frame_ms(role) / 1000.0).to_bits();
++    words[15] = views.slices;
+     let l = &list.list;
+     // SAFETY: an open list with the heap of the views set; the title's
+     // program has just used both views, so their textures are in the states
+@@ -583,7 +591,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     unsafe {
+         uav_barrier(l);
+         l.SetComputeRootSignature(&pass.root);
+-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
++        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+         l.SetComputeRootDescriptorTable(1, views.depth);
+         l.SetComputeRootDescriptorTable(2, views.image);
+         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+diff --git a/crates/victory-gpu/src/compose.rs b/crates/victory-gpu/src/compose.rs
+index 36a57e6c..f1ebfbb0 100644
+--- a/crates/victory-gpu/src/compose.rs
++++ b/crates/victory-gpu/src/compose.rs
+@@ -84,11 +84,11 @@ impl Composer {
+         );
+         // SAFETY: the blobs' own bytes, alive through the calls.
+         unsafe {
+-            let bytes = |b: &ID3DBlob| {
+-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+-            };
+             let device = &host.device;
+-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
++            // Not the blob: under Wine the host refuses the signature inside
++            // it (E_FAIL), while a description read from the source's `RS`
++            // and serialized here works, as the title's own signatures do.
++            let root: ID3D12RootSignature = crate::rootstring::make(device, SOURCE)?;
+             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
+                 pShaderBytecode: b.GetBufferPointer(),
+                 BytecodeLength: b.GetBufferSize(),
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index fd4d49a4..f70446d1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1609,10 +1609,12 @@ impl PlanePass {
+             pShaderBytecode: bytes.as_ptr().cast(),
+             BytecodeLength: bytes.len(),
+         };
+-        // SAFETY: the root signature is inside the pixel shader; the
++        // Not the blob: under Wine the host refuses the signature inside it
++        // (E_FAIL), while a description read from the source's `RS` and
++        // serialized here works, as the title's own signatures do. The
+         // description points at live data and never releases its pointer.
+         unsafe {
+-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
++            let root: ID3D12RootSignature = crate::rootstring::make(device, source)?;
+             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+                 VS: code(&vs[..]),
+@@ -2208,7 +2210,9 @@ cbuffer Span : register(b0) {
+ ByteAddressBuffer now : register(t0);
+ // 16 bytes per piece of the copy: the hash of its bytes when they were
+ // last sent up (or hashed whole, the first time).
+-RWByteAddressBuffer hashes : register(u0);
++// A structured view of the same 16 bytes a piece: Wine's HLSL compiler has
++// no Load4 on a writable byte buffer.
++RWStructuredBuffer<uint4> hashes : register(u0);
+ RWByteAddressBuffer differs : register(u1);
+ groupshared uint4 parts[64];
+ [RootSignature(RS)]
+@@ -2267,12 +2271,12 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+     if (compare != 0u) {
+         // The flag, and above it 31 bits of the hash (`torn`).
+         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
++        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes[piece]) ? 1u : 0u));
+         // With the copy-back on its own thread: the next compare of the
+         // piece finds what is written from here on.
+-        if (compare == 2u) hashes.Store4(piece * 16u, h);
++        if (compare == 2u) hashes[piece] = h;
+     } else {
+-        hashes.Store4(piece * 16u, h);
++        hashes[piece] = h;
+     }
+ }
+ "#;
+@@ -4417,11 +4421,13 @@ impl Host {
+         const RESULTS: u64 = 1 << 20;
+         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+         name(&differs, || "card compare results".into());
+-        // SAFETY: the blob's own bytes; the root signature is inside the
+-        // shader.
++        // Not the blob: under Wine the host refuses the signature inside it
++        // (E_FAIL), while a description read from the source's `RS` and
++        // serialized here works, as the title's own signatures do.
++        let root = crate::rootstring::make(&self.device, CARD_COMPARE)?;
++        // SAFETY: the blob's own bytes.
+         unsafe {
+             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+                 CS: D3D12_SHADER_BYTECODE {
+diff --git a/crates/victory-gpu/src/host/awake.rs b/crates/victory-gpu/src/host/awake.rs
+index 14f6ea5b..b4521087 100644
+--- a/crates/victory-gpu/src/host/awake.rs
++++ b/crates/victory-gpu/src/host/awake.rs
+@@ -126,7 +126,10 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
+     // root signature is inside it. Two closed lists, sent in turn, whose
+     // objects live until what was sent last has run.
+     unsafe {
+-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
++        // Not the blob: under Wine the host refuses the signature inside it
++        // (E_FAIL), while a description read from the source's `RS` and
++        // serialized here works, as the title's own signatures do.
++        let root: ID3D12RootSignature = crate::rootstring::make(device, COUNT)?;
+         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+             pRootSignature: std::mem::transmute_copy(&root),
+             CS: D3D12_SHADER_BYTECODE {
+diff --git a/crates/victory-gpu/src/host/send.rs b/crates/victory-gpu/src/host/send.rs
+index 0dc08f97..dd0deb4f 100644
+--- a/crates/victory-gpu/src/host/send.rs
++++ b/crates/victory-gpu/src/host/send.rs
+@@ -83,10 +83,12 @@ fn pass(host: &Host) -> Option<&'static Pass> {
+     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+     PASS.get_or_init(|| {
+         let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+-        // SAFETY: the code lives through the calls; the root signature is
+-        // inside it.
++        // SAFETY: the code lives through the calls. Not the blob for the
++        // root signature: under Wine the host refuses the signature inside
++        // it (E_FAIL), while a description read from the source's `RS` and
++        // serialized here works, as the title's own signatures do.
+         unsafe {
+-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
++            let root: ID3D12RootSignature = crate::rootstring::make(&host.device, SCATTER).ok()?;
+             let pso: ID3D12PipelineState = host
+                 .device
+                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+diff --git a/crates/victory-gpu/src/host/upcheck.rs b/crates/victory-gpu/src/host/upcheck.rs
+index 513dbc8b..8cc7c51f 100644
+--- a/crates/victory-gpu/src/host/upcheck.rs
++++ b/crates/victory-gpu/src/host/upcheck.rs
+@@ -69,10 +69,12 @@ fn pass(host: &Host) -> Option<&'static Pass> {
+     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+     PASS.get_or_init(|| {
+         let code = compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+-        // SAFETY: the code lives through the calls; the root signature is
+-        // inside it.
++        // SAFETY: the code lives through the calls. Not the blob for the
++        // root signature: under Wine the host refuses the signature inside
++        // it (E_FAIL), while a description read from the source's `RS` and
++        // serialized here works, as the title's own signatures do.
+         unsafe {
+-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
++            let root: ID3D12RootSignature = crate::rootstring::make(&host.device, SOURCE).ok()?;
+             let pso: ID3D12PipelineState = host
+                 .device
+                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index c1c9bafe..d2f9cd74 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -60,7 +60,7 @@ ByteAddressBuffer count_buf : register(t1);
+ RWByteAddressBuffer dst_args : register(u0);
+ // The list's work so far (vertex instances, threads): past the budget,
+ // records run empty.
+-RWByteAddressBuffer budget : register(u1);
++RWStructuredBuffer<uint> budget : register(u1);
+ static const uint BUDGET = 1u << 27;
+ // The vertices or indices an instance from which a draw record runs empty.
+ static const uint MOST_DRAW = 1u << 23;
+@@ -161,8 +161,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+         // (`rest`).
+         // Only the group's own records are walked (one, clamped alone).
+         uint before;
+-        budget.InterlockedOr(0, 0, before);
+-        [allow_uav_condition]
++        InterlockedOr(budget[0], 0, before);
+         while (before < BUDGET) {
+             uint next = before;
+             for (uint j = 0; j < n; j++) {
+@@ -173,7 +172,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+             }
+             if (next == before) break;
+             uint prev;
+-            budget.InterlockedCompareExchange(0, before, next, prev);
++            InterlockedCompareExchange(budget[0], before, next, prev);
+             if (prev == before) break;
+             before = prev;
+         }
+@@ -195,17 +194,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+         // the largest cost there was (small ones are not told).
+         uint told;
+         if (refused > 0) {
+-            budget.InterlockedAdd(12, refused, told);
++            InterlockedAdd(budget[3], refused, told);
+         }
+         if (biggest >= (1u << 22)) {
+-            budget.InterlockedMax(16, biggest, told);
++            InterlockedMax(budget[4], biggest, told);
+         }
+     }
+     GroupMemoryBarrierWithGroupSync();
+     if (gi == 0 && kind > 2 && n > 0) {
+         uint was;
+-        budget.InterlockedMax(4, largest_asked, was);
+-        budget.InterlockedAdd(8, all_asked, was);
++        InterlockedMax(budget[1], largest_asked, was);
++        InterlockedAdd(budget[2], all_asked, was);
+     }
+     if (!active) {
+         return;
+@@ -339,11 +338,15 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
+         return Err(e);
+     }
+     let code = code.ok_or_else(windows::core::Error::empty)?;
+-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
++    // The blob is not handed to `CreateRootSignature`: under Wine the host
++    // refuses the signature inside it (E_FAIL), while a description read
++    // from the source's `RS` and serialized here works, as the title's own
++    // signatures do.
++    let root = crate::rootstring::make(device, source)?;
++    // SAFETY: the blob's own bytes.
+     unsafe {
+         let bytes =
+             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+             pRootSignature: std::mem::transmute_copy(&root),
+             CS: D3D12_SHADER_BYTECODE {
+diff --git a/crates/victory-gpu/src/indirect/batch.rs b/crates/victory-gpu/src/indirect/batch.rs
+index d4f192d1..a66ce6ce 100644
+--- a/crates/victory-gpu/src/indirect/batch.rs
++++ b/crates/victory-gpu/src/indirect/batch.rs
+@@ -40,7 +40,7 @@ ByteAddressBuffer src3 : register(t3);
+ // record's offset in the source; its place in the scratch buffer; nothing.
+ ByteAddressBuffer jobs : register(t4);
+ RWByteAddressBuffer dst_args : register(u0);
+-RWByteAddressBuffer budget : register(u1);
++RWStructuredBuffer<uint> budget : register(u1);
+ static const uint BUDGET = 1u << 27;
+ static const uint GROUPS = 1u << 20;
+ groupshared uint costs[64];
+@@ -117,8 +117,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+     uint n = count > first ? min(64u, count - first) : 0u;
+     if (gi == 0 && n > 0) {
+         uint before;
+-        budget.InterlockedOr(0, 0, before);
+-        [allow_uav_condition]
++        InterlockedOr(budget[0], 0, before);
+         while (before < BUDGET) {
+             uint next = before;
+             for (uint j = 0; j < n; j++) {
+@@ -129,7 +128,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+             }
+             if (next == before) break;
+             uint prev;
+-            budget.InterlockedCompareExchange(0, before, next, prev);
++            InterlockedCompareExchange(budget[0], before, next, prev);
+             if (prev == before) break;
+             before = prev;
+         }
+@@ -151,17 +150,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+         // the largest cost there was (small ones are not told).
+         uint told;
+         if (refused > 0) {
+-            budget.InterlockedAdd(12, refused, told);
++            InterlockedAdd(budget[3], refused, told);
+         }
+         if (biggest >= (1u << 22)) {
+-            budget.InterlockedMax(16, biggest, told);
++            InterlockedMax(budget[4], biggest, told);
+         }
+     }
+     GroupMemoryBarrierWithGroupSync();
+     if (gi == 0 && n > 0 && all_asked > 0) {
+         uint was;
+-        budget.InterlockedMax(4, largest_asked, was);
+-        budget.InterlockedAdd(8, all_asked, was);
++        InterlockedMax(budget[1], largest_asked, was);
++        InterlockedAdd(budget[2], all_asked, was);
+     }
+     if (!active) {
+         return;
+diff --git a/crates/victory-gpu/src/inplace.rs b/crates/victory-gpu/src/inplace.rs
+index 4bb00c4b..3d9ddf7c 100644
+--- a/crates/victory-gpu/src/inplace.rs
++++ b/crates/victory-gpu/src/inplace.rs
+@@ -762,12 +762,15 @@ impl Rig {
+         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
+         let mut code: Option<ID3DBlob> = None;
+         // SAFETY: the source and names live through the call; then the
+-        // blob's own bytes, which hold the root signature too.
++        // blob's own bytes.
+         let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+             D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
+             let code = code.ok_or_else(windows::core::Error::empty)?;
++            // Not the blob: under Wine the host refuses the signature inside
++            // it (E_FAIL), while a description read from the source's `RS`
++            // and serialized here works, as the title's own signatures do.
++            let root = crate::rootstring::make(&self.device, SOURCE)?;
+             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 5a828f3d..a9fd56f0 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -81,6 +81,8 @@ mod residency;
+ pub mod resource;
+ pub mod root;
+ #[cfg(windows)]
++mod rootstring;
++#[cfg(windows)]
+ mod safecopy;
+ #[cfg(windows)]
+ mod sampler;
+diff --git a/crates/victory-gpu/src/lightprobe.rs b/crates/victory-gpu/src/lightprobe.rs
+index b162f4ad..d2942a3f 100644
+--- a/crates/victory-gpu/src/lightprobe.rs
++++ b/crates/victory-gpu/src/lightprobe.rs
+@@ -152,10 +152,14 @@ fn pipeline(
+     rs: &str,
+     entry: windows::core::PCSTR,
+ ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+-    let code = crate::host::compile(&format!("#define {part}\n#define RS \"{rs}\"\n{SOURCE}"), entry, s!("cs_5_1"))?;
+-    // SAFETY: the root signature is inside the shader; plain creations.
++    let source = format!("#define {part}\n#define RS \"{rs}\"\n{SOURCE}");
++    let code = crate::host::compile(&source, entry, s!("cs_5_1"))?;
++    // SAFETY: plain creations. Not the blob for the root signature: under
++    // Wine the host refuses the signature inside it (E_FAIL), while a
++    // description read from the source's `RS` and serialized here works,
++    // as the title's own signatures do.
+     unsafe {
+-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
++        let root: ID3D12RootSignature = crate::rootstring::make(device, &source)?;
+         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+             pRootSignature: std::mem::transmute_copy(&root),
+             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 2ca115f0..89a12cae 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -493,7 +493,32 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+     // The rejected bytes are let go (a mapped file is unmapped) before the
+     // empty library is made: nothing reads them any more.
+     drop(blob);
+-    let library = make(&[]).ok()?;
++    // An empty library is asked for with a null blob: vkd3d-proton refuses a
++    // non-null blob of length 0 (an empty Rust slice) with E_INVALIDARG, and no
++    // pipeline was ever kept under Proton. As DexNom PR #36 / upstream PR #1722.
++    let empty = || -> windows::core::Result<ID3D12PipelineLibrary1> {
++        let mut out = std::ptr::null_mut();
++        // SAFETY: the method's own arguments; a null blob of length 0 makes
++        // an empty library, written to `out`.
++        unsafe {
++            (Interface::vtable(device).CreatePipelineLibrary)(
++                Interface::as_raw(device),
++                std::ptr::null(),
++                0,
++                &ID3D12PipelineLibrary::IID,
++                &mut out,
++            )
++            .ok()?;
++            ID3D12PipelineLibrary::from_raw(out).cast()
++        }
++    };
++    let library = match empty() {
++        Ok(library) => library,
++        Err(e) => {
++            tracing::info!(error = %e, "empty host pipeline library refused");
++            return None;
++        }
++    };
+     Some(Library {
+         library,
+         _blob: Blob::None,
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 7bd2ca7e..57ad7840 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -674,6 +674,8 @@ fn spawn_worker(screens_only: bool) -> bool {
+     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new()
+         .name(format!("victory-pipelines-{slot}"))
++        // 64 MB: deep shader compiles overflow the default stack under Wine (DexNom #37).
++        .stack_size(64 << 20)
+         .spawn(move || {
+             WORKER_SLOT.set(slot);
+             // Below the title's own threads (loading, recording),
+diff --git a/crates/victory-gpu/src/replay/play/merge.rs b/crates/victory-gpu/src/replay/play/merge.rs
+index c2e7ad3c..af5aa8c1 100644
+--- a/crates/victory-gpu/src/replay/play/merge.rs
++++ b/crates/victory-gpu/src/replay/play/merge.rs
+@@ -174,7 +174,10 @@ impl Player {
+                 code.GetBufferPointer().cast::<u8>(),
+                 code.GetBufferSize(),
+             );
+-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
++            // Not the blob: under Wine the host refuses the signature inside
++            // it (E_FAIL), while a description read from the source's `RS`
++            // and serialized here works, as the title's own signatures do.
++            let root: ID3D12RootSignature = crate::rootstring::make(&self.device, SOURCE)?;
+             let pso =
+                 self.device
+                     .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+diff --git a/crates/victory-gpu/src/rootstring.rs b/crates/victory-gpu/src/rootstring.rs
+new file mode 100644
+index 00000000..ffc6035c
+--- /dev/null
++++ b/crates/victory-gpu/src/rootstring.rs
+@@ -0,0 +1,408 @@
++//! Root signatures for the shaders we compile ourselves: read from the
++//! `RS` string in the HLSL (`#define RS "..."`) and serialized from a
++//! description built from it, not taken out of the compiled blob. Under
++//! Wine the host refuses the embedded signature of the blob its compiler
++//! returns (E_FAIL), while a description we serialize ourselves works, as
++//! the title's own signatures do. Reading the string from the same source
++//! the shaders were compiled from keeps the description and what the
++//! shaders expect one and the same, word for word.
++
++use windows::Win32::Graphics::Direct3D::ID3DBlob;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Error;
++
++/// The root signature of the shaders compiled from `source`, read from its
++/// `#define RS "..."`.
++pub(crate) fn make(device: &ID3D12Device, source: &str) -> windows::core::Result<ID3D12RootSignature> {
++    const MARK: &str = "#define RS \"";
++    let refused = |why: &str| {
++        tracing::warn!(why, "a root signature of ours could not be read from the shader's source");
++        Error::empty()
++    };
++    let Some(at) = source.find(MARK) else {
++        return Err(refused("the source carries no RS"));
++    };
++    let rest = &source[at + MARK.len()..];
++    let Some(end) = rest.find('"') else {
++        return Err(refused("the RS is never closed"));
++    };
++    let sig = parse(&rest[..end]).ok_or_else(|| refused("the RS is of a word not understood"))?;
++    serialize(device, &sig)
++}
++
++/// What a parsed RS string is of, before it points into arrays.
++struct Sig {
++    params: Vec<Param>,
++    samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
++    flags: D3D12_ROOT_SIGNATURE_FLAGS,
++}
++
++enum Param {
++    Constants(D3D12_ROOT_CONSTANTS, D3D12_SHADER_VISIBILITY),
++    Descriptor(D3D12_ROOT_PARAMETER_TYPE, D3D12_ROOT_DESCRIPTOR, D3D12_SHADER_VISIBILITY),
++    Table(Vec<D3D12_DESCRIPTOR_RANGE>, D3D12_SHADER_VISIBILITY),
++}
++
++fn parse(text: &str) -> Option<Sig> {
++    let mut sig = Sig {
++        params: Vec::new(),
++        samplers: Vec::new(),
++        flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
++    };
++    for piece in split_top(text) {
++        let (name, args) = element(piece.trim())?;
++        match name {
++            "RootFlags" => sig.flags = D3D12_ROOT_SIGNATURE_FLAGS(flags(args)),
++            "RootConstants" => sig.params.push(constants(args)?),
++            "SRV" => sig.params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, args)?),
++            "UAV" => sig.params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, args)?),
++            "CBV" => sig.params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, args)?),
++            "DescriptorTable" => sig.params.push(table(args)?),
++            "StaticSampler" => sig.samplers.push(sampler(args)?),
++            _ => return None,
++        }
++    }
++    Some(sig)
++}
++
++/// The pieces `text` is of: its top-level words, commas between
++/// parentheses passed over.
++fn split_top(text: &str) -> Vec<&str> {
++    let mut pieces = Vec::new();
++    let (mut depth, mut start) = (0usize, 0);
++    for (at, c) in text.char_indices() {
++        match c {
++            '(' => depth += 1,
++            ')' => depth = depth.saturating_sub(1),
++            ',' if depth == 0 => {
++                pieces.push(&text[start..at]);
++                start = at + 1;
++            }
++            _ => {}
++        }
++    }
++    pieces.push(&text[start..]);
++    pieces
++}
++
++/// An element as its name and what is between its parentheses.
++fn element(piece: &str) -> Option<(&str, &str)> {
++    let (name, rest) = piece.split_once('(')?;
++    let end = rest.rfind(')')?;
++    Some((name.trim(), &rest[..end]))
++}
++
++/// A `key = value` word.
++fn pair(word: &str) -> Option<(&str, &str)> {
++    word.split_once('=').map(|(key, value)| (key.trim(), value.trim()))
++}
++
++/// A register word like `t3`: its number, of the kind `letter` names.
++fn register(word: &str, letter: char) -> Option<u32> {
++    let (first, number) = word.split_at(1);
++    (first.chars().next()? == letter).then(|| number.parse().ok())?
++}
++
++fn constants(args: &str) -> Option<Param> {
++    let mut count = None;
++    let mut register_at = None;
++    let mut space = 0;
++    let mut visibility = D3D12_SHADER_VISIBILITY_ALL;
++    for word in split_top(args) {
++        let word = word.trim();
++        match pair(word) {
++            Some(("num32BitConstants", value)) => count = value.parse().ok(),
++            Some(("visibility", value)) => visibility = shader_visibility(value)?,
++            Some(("space", value)) => space = value.parse().ok()?,
++            Some(_) => return None,
++            None => register_at = register(word, 'b'),
++        }
++    }
++    Some(Param::Constants(
++        D3D12_ROOT_CONSTANTS {
++            Num32BitValues: count?,
++            ShaderRegister: register_at?,
++            RegisterSpace: space,
++        },
++        visibility,
++    ))
++}
++
++fn descriptor(kind: D3D12_ROOT_PARAMETER_TYPE, args: &str) -> Option<Param> {
++    let letter = match kind {
++        D3D12_ROOT_PARAMETER_TYPE_SRV => 't',
++        D3D12_ROOT_PARAMETER_TYPE_UAV => 'u',
++        _ => 'b',
++    };
++    let mut register_at = None;
++    let mut space = 0;
++    let mut visibility = D3D12_SHADER_VISIBILITY_ALL;
++    for word in split_top(args) {
++        let word = word.trim();
++        match pair(word) {
++            Some(("visibility", value)) => visibility = shader_visibility(value)?,
++            Some(("space", value)) => space = value.parse().ok()?,
++            Some(_) => return None,
++            None => register_at = register(word, letter),
++        }
++    }
++    Some(Param::Descriptor(
++        kind,
++        D3D12_ROOT_DESCRIPTOR { ShaderRegister: register_at?, RegisterSpace: space },
++        visibility,
++    ))
++}
++
++fn table(args: &str) -> Option<Param> {
++    let mut visibility = D3D12_SHADER_VISIBILITY_ALL;
++    let mut ranges = Vec::new();
++    for word in split_top(args) {
++        let word = word.trim();
++        if word.contains('(') {
++            ranges.push(range(word)?);
++        } else {
++            match pair(word) {
++                Some(("visibility", value)) => visibility = shader_visibility(value)?,
++                _ => return None,
++            }
++        }
++    }
++    Some(Param::Table(ranges, visibility))
++}
++
++/// One range of a table: `SRV(t0, numDescriptors=2)` and such.
++fn range(word: &str) -> Option<D3D12_DESCRIPTOR_RANGE> {
++    let (name, args) = element(word.trim())?;
++    let kind = match name {
++        "SRV" => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++        "UAV" => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
++        "CBV" => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
++        "Sampler" => D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
++        _ => return None,
++    };
++    let letter = match kind {
++        D3D12_DESCRIPTOR_RANGE_TYPE_SRV => 't',
++        D3D12_DESCRIPTOR_RANGE_TYPE_UAV => 'u',
++        D3D12_DESCRIPTOR_RANGE_TYPE_CBV => 'b',
++        _ => 's',
++    };
++    let mut base = None;
++    let mut count = 1;
++    let mut space = 0;
++    for piece in split_top(args) {
++        let word = piece.trim();
++        match pair(word) {
++            // The 1.0 serialization carries no range flags; the strings that
++            // name them are the title's volatile tables as ours already are.
++            Some(("flags", _)) => {}
++            Some(("numDescriptors", value)) => count = value.parse().ok()?,
++            Some(("space", value)) => space = value.parse().ok()?,
++            Some(_) => return None,
++            None => base = register(word, letter),
++        }
++    }
++    Some(D3D12_DESCRIPTOR_RANGE {
++        RangeType: kind,
++        NumDescriptors: count,
++        BaseShaderRegister: base?,
++        RegisterSpace: space,
++        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
++    })
++}
++
++fn sampler(args: &str) -> Option<D3D12_STATIC_SAMPLER_DESC> {
++    // The grammar's defaults, for the words the string leaves out.
++    let mut desc = D3D12_STATIC_SAMPLER_DESC {
++        Filter: D3D12_FILTER_ANISOTROPIC,
++        AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
++        AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
++        AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
++        MipLODBias: 0.0,
++        MaxAnisotropy: 16,
++        ComparisonFunc: D3D12_COMPARISON_FUNC_NONE,
++        BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
++        MinLOD: 0.0,
++        MaxLOD: f32::MAX,
++        ShaderRegister: 0,
++        RegisterSpace: 0,
++        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++    };
++    let mut register_at = None;
++    for word in split_top(args) {
++        let word = word.trim();
++        match pair(word) {
++            Some(("filter", value)) => desc.Filter = filter(value)?,
++            Some(("addressU", value)) => desc.AddressU = address(value)?,
++            Some(("addressV", value)) => desc.AddressV = address(value)?,
++            Some(("addressW", value)) => desc.AddressW = address(value)?,
++            Some(("mipLODBias", value)) => desc.MipLODBias = value.parse().ok()?,
++            Some(("maxAnisotropy", value)) => desc.MaxAnisotropy = value.parse().ok()?,
++            Some(("comparisonFunc", value)) => desc.ComparisonFunc = comparison(value)?,
++            Some(("borderColor", value)) => desc.BorderColor = border(value)?,
++            Some(("minLOD", value)) => desc.MinLOD = value.parse().ok()?,
++            Some(("maxLOD", value)) => desc.MaxLOD = value.parse().ok()?,
++            Some(("space", value)) => desc.RegisterSpace = value.parse().ok()?,
++            Some(("visibility", value)) => desc.ShaderVisibility = shader_visibility(value)?,
++            Some(_) => return None,
++            None => register_at = register(word, 's'),
++        }
++    }
++    desc.ShaderRegister = register_at?;
++    Some(desc)
++}
++
++fn filter(name: &str) -> Option<D3D12_FILTER> {
++    Some(match name {
++        "FILTER_MIN_MAG_MIP_POINT" => D3D12_FILTER_MIN_MAG_MIP_POINT,
++        "FILTER_MIN_MAG_POINT_MIP_LINEAR" => D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR,
++        "FILTER_MIN_POINT_MAG_MIP_LINEAR" => D3D12_FILTER_MIN_POINT_MAG_MIP_LINEAR,
++        "FILTER_MIN_LINEAR_MAG_MIP_POINT" => D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT,
++        "FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR" => D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR,
++        "FILTER_MIN_MAG_LINEAR_MIP_POINT" => D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
++        "FILTER_MIN_MAG_MIP_LINEAR" => D3D12_FILTER_MIN_MAG_MIP_LINEAR,
++        "FILTER_ANISOTROPIC" => D3D12_FILTER_ANISOTROPIC,
++        "FILTER_COMPARISON_MIN_MAG_MIP_POINT" => D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
++        "FILTER_COMPARISON_MIN_MAG_MIP_LINEAR" => D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
++        "FILTER_COMPARISON_ANISOTROPIC" => D3D12_FILTER_COMPARISON_ANISOTROPIC,
++        "FILTER_MINIMUM_MIN_MAG_MIP_LINEAR" => D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR,
++        "FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR" => D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR,
++        _ => return None,
++    })
++}
++
++fn address(name: &str) -> Option<D3D12_TEXTURE_ADDRESS_MODE> {
++    Some(match name {
++        "TEXTURE_ADDRESS_WRAP" => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
++        "TEXTURE_ADDRESS_MIRROR" => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
++        "TEXTURE_ADDRESS_CLAMP" => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        "TEXTURE_ADDRESS_BORDER" => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
++        "TEXTURE_ADDRESS_MIRROR_ONCE" => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
++        _ => return None,
++    })
++}
++
++fn comparison(name: &str) -> Option<D3D12_COMPARISON_FUNC> {
++    Some(match name {
++        "COMPARISON_NONE" => D3D12_COMPARISON_FUNC_NONE,
++        "COMPARISON_LESS" => D3D12_COMPARISON_FUNC_LESS,
++        "COMPARISON_EQUAL" => D3D12_COMPARISON_FUNC_EQUAL,
++        "COMPARISON_LESS_EQUAL" => D3D12_COMPARISON_FUNC_LESS_EQUAL,
++        "COMPARISON_GREATER" => D3D12_COMPARISON_FUNC_GREATER,
++        "COMPARISON_NOT_EQUAL" => D3D12_COMPARISON_FUNC_NOT_EQUAL,
++        "COMPARISON_GREATER_EQUAL" => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
++        "COMPARISON_ALWAYS" => D3D12_COMPARISON_FUNC_ALWAYS,
++        _ => return None,
++    })
++}
++
++fn border(name: &str) -> Option<D3D12_STATIC_BORDER_COLOR> {
++    Some(match name {
++        "STATIC_BORDER_COLOR_OPAQUE_BLACK" => D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
++        "STATIC_BORDER_COLOR_OPAQUE_WHITE" => D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
++        "STATIC_BORDER_COLOR_TRANSPARENT_BLACK" => D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
++        _ => return None,
++    })
++}
++
++fn shader_visibility(name: &str) -> Option<D3D12_SHADER_VISIBILITY> {
++    Some(match name {
++        "SHADER_VISIBILITY_ALL" => D3D12_SHADER_VISIBILITY_ALL,
++        "SHADER_VISIBILITY_VERTEX" => D3D12_SHADER_VISIBILITY_VERTEX,
++        "SHADER_VISIBILITY_HULL" => D3D12_SHADER_VISIBILITY_HULL,
++        "SHADER_VISIBILITY_DOMAIN" => D3D12_SHADER_VISIBILITY_DOMAIN,
++        "SHADER_VISIBILITY_GEOMETRY" => D3D12_SHADER_VISIBILITY_GEOMETRY,
++        "SHADER_VISIBILITY_PIXEL" => D3D12_SHADER_VISIBILITY_PIXEL,
++        _ => return None,
++    })
++}
++
++/// A root flag word: the names the strings use, or a number.
++fn flags(text: &str) -> i32 {
++    let mut value = 0;
++    for name in text.split('|') {
++        let bit = match name.trim() {
++            "0" => 0,
++            "ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT" => D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0,
++            "ALLOW_STREAM_OUTPUT" => D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT.0,
++            "DENY_VERTEX_SHADER_ROOT_ACCESS" => D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS.0,
++            "DENY_HULL_SHADER_ROOT_ACCESS" => D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS.0,
++            "DENY_DOMAIN_SHADER_ROOT_ACCESS" => D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS.0,
++            "DENY_GEOMETRY_SHADER_ROOT_ACCESS" => D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS.0,
++            "DENY_PIXEL_SHADER_ROOT_ACCESS" => D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS.0,
++            _ => return 0,
++        };
++        value |= bit;
++    }
++    value
++}
++
++fn serialize(device: &ID3D12Device, sig: &Sig) -> windows::core::Result<ID3D12RootSignature> {
++    // The tables' ranges are pointed at, so they are flattened into one
++    // array that lives through the serialization, then the parameters.
++    let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE> = Vec::new();
++    let mut tables: Vec<(u32, u32)> = Vec::new();
++    for param in &sig.params {
++        if let Param::Table(own, _) = param {
++            tables.push((ranges.len() as u32, own.len() as u32));
++            ranges.extend_from_slice(own);
++        }
++    }
++    let mut left = tables.iter();
++    let params: Vec<D3D12_ROOT_PARAMETER> = sig
++        .params
++        .iter()
++        .map(|param| match param {
++            Param::Table(_, visibility) => {
++                let (first, count) = *left.next()?;
++                Some(D3D12_ROOT_PARAMETER {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                    ShaderVisibility: *visibility,
++                    Anonymous: D3D12_ROOT_PARAMETER_0 {
++                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
++                            NumDescriptorRanges: count,
++                            pDescriptorRanges: ranges[first as usize..].as_ptr(),
++                        },
++                    },
++                })
++            }
++            Param::Constants(constants, visibility) => Some(D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                ShaderVisibility: *visibility,
++                Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: *constants },
++            }),
++            Param::Descriptor(kind, descriptor, visibility) => Some(D3D12_ROOT_PARAMETER {
++                ParameterType: *kind,
++                ShaderVisibility: *visibility,
++                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: *descriptor },
++            }),
++        })
++        .collect::<Option<Vec<_>>>()
++        .ok_or_else(Error::empty)?;
++    let desc = D3D12_ROOT_SIGNATURE_DESC {
++        NumParameters: params.len() as u32,
++        pParameters: params.as_ptr(),
++        NumStaticSamplers: sig.samplers.len() as u32,
++        pStaticSamplers: sig.samplers.as_ptr(),
++        Flags: sig.flags,
++    };
++    // SAFETY: the description points at the live arrays; the blob is read
++    // in full before it is released.
++    unsafe {
++        let mut blob: Option<ID3DBlob> = None;
++        let mut errors: Option<ID3DBlob> = None;
++        if let Err(e) = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, Some(&mut errors)) {
++            if let Some(errors) = errors {
++                let text = std::slice::from_raw_parts(
++                    errors.GetBufferPointer().cast::<u8>(),
++                    errors.GetBufferSize(),
++                );
++                tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
++            }
++            return Err(e);
++        }
++        let blob = blob.ok_or_else(Error::empty)?;
++        let bytes =
++            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
++        device.CreateRootSignature(0, bytes)
++    }
++}
+diff --git a/crates/victory-loader/src/hooks.rs b/crates/victory-loader/src/hooks.rs
+new file mode 100644
+index 00000000..b34dc0d9
+--- /dev/null
++++ b/crates/victory-loader/src/hooks.rs
+@@ -0,0 +1,88 @@
++//! Opt-in compatibility hooks for known title builds.
++//!
++//! Only per-build offsets and short byte signatures live here (asset policy:
++//! nothing of the title itself). Every hook checks the build's hash and the
++//! exact bytes it replaces, and does nothing otherwise.
++
++use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
++use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++/// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
++const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
++
++/// Environment variable that turns the watchdog hook on.
++pub(crate) const NO_WATCHDOG_ENV: &str = "VICTORY_NO_WATCHDOG";
++
++/// One code patch: `rva` must hold exactly `expect` before `new` is written.
++struct Patch {
++    what: &'static str,
++    rva: usize,
++    expect: &'static [u8],
++    new: &'static [u8],
++}
++
++/// The title's watchdog thread ends the process on purpose when its main
++/// thread has not advanced for about 30 one-second ticks. Two places do it:
++/// the handler it calls (`mov dword ptr [0], imm32`) and, when the handler
++/// returns or is unset, a fallback right after the call (`mov dword ptr [0],
++/// 0; int3`). Jumping over the whole block returns the loop to its normal
++/// path; the first patch makes the handler harmless if something else calls it.
++const WATCHDOG: &[Patch] = &[
++    Patch {
++        what: "watchdog: skip the call and the fallback fault",
++        rva: 0x2215c27,
++        // mov rax, [rip + disp32] (the handler pointer)
++        expect: &[0x48, 0x8B, 0x05, 0x1A, 0x07, 0xFA, 0x04],
++        // jmp +0x18 (to the loop's normal continuation), then NOPs
++        new: &[0xEB, 0x18, 0x90, 0x90, 0x90, 0x90, 0x90],
++    },
++    Patch {
++        what: "watchdog: handler's deliberate fault",
++        rva: 0x23cf683,
++        expect: &[0xC7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xD4, 0x8B, 0x4D],
++        // an eleven-byte NOP
++        new: &[0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0],
++    },
++];
++
++/// Applies the watchdog patches whose bytes match. Returns how many applied.
++///
++/// # Safety
++/// `base` is the mapped image whose original BLAKE3 is `hash`, and no title
++/// code is running yet.
++pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize {
++    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
++        return 0;
++    }
++    WATCHDOG
++        .iter()
++        // SAFETY: forwarded from this function's contract.
++        .filter(|p| unsafe { apply(base, p) })
++        .count()
++}
++
++/// # Safety
++/// See `disarm_watchdog`.
++unsafe fn apply(base: usize, p: &Patch) -> bool {
++    let at = (base + p.rva) as *mut u8;
++    // SAFETY: the offset is inside the mapped .text of this exact build.
++    let now = unsafe { std::slice::from_raw_parts(at, p.expect.len()) };
++    if now != p.expect || p.new.len() != p.expect.len() {
++        tracing::warn!(what = p.what, "hook skipped: the bytes are not the expected ones");
++        return false;
++    }
++    let mut old = 0;
++    // SAFETY: changing the protection of those bytes only, restored below.
++    if unsafe { VirtualProtect(at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
++        return false;
++    }
++    // SAFETY: writable now; the bytes are the ones checked above.
++    unsafe {
++        std::ptr::copy_nonoverlapping(p.new.as_ptr(), at, p.new.len());
++        VirtualProtect(at as _, p.new.len(), old, &mut old);
++        FlushInstructionCache(GetCurrentProcess(), at as _, p.new.len());
++    }
++    tracing::info!(what = p.what, "hook applied");
++    true
++}
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index e28b5e82..59ceaaa2 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -27,6 +27,8 @@ mod crash;
+ #[cfg(windows)]
+ pub mod descriptor_sites;
+ pub mod frame_rate;
++#[cfg(windows)]
++mod hooks;
+ pub mod prepare;
+ pub(crate) mod publish;
+ pub mod resolution;
+diff --git a/crates/victory-loader/src/windows.rs b/crates/victory-loader/src/windows.rs
+index a0375efd..5b797519 100644
+--- a/crates/victory-loader/src/windows.rs
++++ b/crates/victory-loader/src/windows.rs
+@@ -84,6 +84,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+         // SAFETY: just mapped, and no title code has run.
+         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+     }
++    if std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
++        // SAFETY: just mapped, and no title code has run.
++        let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
++        tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
++    }
+     tracing::info!(
+         base = format_args!("{:#x}", loaded.base()),
+         preferred = format_args!("{:#x}", loaded.info.image_base),

@@ -1,0 +1,455 @@
+Wine's write watch over placed host imports (wine-vulkan-placed-host-import.patch): the kernel's
+write watch (userfaultfd + PAGEMAP_SCAN) sees no write to the driver's VM_PFNMAP mapping placed over
+a write-watched view, nor to the anonymous pages that stand in after it. ntdll_placed_write_watch
+(called by win32u) watches such pieces with page protections, as Wine does without kernel write
+watches, and hands them back to the kernel's watch when the import is freed. On top of
+wine-virtual-writewatch.patch.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index cdf4216..49ff43b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1459,6 +1459,169 @@ static void unregister_view( struct file_view *view )
+ }
+ 
+ 
++/* Pieces of write-watched views that hold driver memory mapped over them: win32u's placed host
++ * imports (wine-vulkan-placed-host-import.patch, ntdll_placed_write_watch below). The kernel's
++ * write watch cannot see writes there: the driver's mapping is a VM_PFNMAP one, which
++ * PAGEMAP_SCAN skips, and it replaced the userfaultfd-registered pages. So with kernel write
++ * watches these pieces are watched as Wine does without them: VPROT_WRITEWATCH on each page not
++ * written since the last reset, no PROT_WRITE until its first write faults. Sorted by base,
++ * disjoint; virtual_mutex guards them. */
++struct placed_ww
++{
++    char *base;
++    char *end;
++};
++#define PLACED_WW_MAX 4096  /* imports are few; fixed, so nothing is allocated under virtual_mutex */
++static struct placed_ww placed_ww[PLACED_WW_MAX];
++static unsigned int placed_ww_count;
++
++/* The index of the first piece that ends after addr. */
++static unsigned int placed_ww_first( const char *addr )
++{
++    unsigned int lo = 0, hi = placed_ww_count;
++
++    while (lo < hi)
++    {
++        unsigned int mid = (lo + hi) / 2;
++        if (placed_ww[mid].end <= addr) lo = mid + 1;
++        else hi = mid;
++    }
++    return lo;
++}
++
++/* The first placed part of [addr, end): TRUE and its bounds. */
++static BOOL placed_ww_next( const char *addr, const char *end, char **start, char **stop )
++{
++    unsigned int i;
++
++    /* (addr == end: nothing left; a piece across end would give an empty part forever) */
++    if (!placed_ww_count || addr >= end) return FALSE;
++    i = placed_ww_first( addr );
++    if (i == placed_ww_count || placed_ww[i].base >= end) return FALSE;
++    *start = max( placed_ww[i].base, (char *)addr );
++    *stop = min( placed_ww[i].end, (char *)end );
++    return TRUE;
++}
++
++static inline BOOL placed_ww_overlaps( const void *addr, size_t size )
++{
++    char *start, *stop;
++    return placed_ww_next( addr, (const char *)addr + size, &start, &stop );
++}
++
++/* Placed pieces are protected in blocks of this size, not page by page: each protection change
++ * splits the driver's mapping, and a VM_PFNMAP mapping never merges again, so page-sized ones
++ * left hundreds of thousands of mappings that every reset protected again (a title writing 2 GB
++ * of heaps there stalled for minutes). A write opens its whole block, whose pages all count as
++ * written. WINE_VK_PLACED_WRITE_WATCH_KB sets it (a power of two, 4 to 1048576; default 2048). */
++static size_t placed_ww_block = 2 << 20;
++
++static void placed_ww_init_block(void)
++{
++    static int done;
++    const char *v;
++    unsigned long kb;
++
++    if (done) return;
++    done = 1;
++    if (!(v = getenv( "WINE_VK_PLACED_WRITE_WATCH_KB" )) || !(kb = strtoul( v, NULL, 10 ))) return;
++    if (kb < 4 || kb > (1ul << 20) || (kb & (kb - 1))) return;
++    placed_ww_block = kb << 10;
++}
++
++/* The block of page, cut to [lo, hi). */
++static void placed_ww_block_of( char *page, char *lo, char *hi, char **start, char **stop )
++{
++    char *block = (char *)((UINT_PTR)page & ~(UINT_PTR)(placed_ww_block - 1));
++    *start = max( block, lo );
++    *stop = min( block + placed_ww_block, hi );
++}
++
++/* The block of a page in a piece, cut to the piece. */
++static void placed_ww_piece_block( char *page, char **start, char **stop )
++{
++    unsigned int i = placed_ww_first( page );
++    placed_ww_block_of( page, placed_ww[i].base, placed_ww[i].end, start, stop );
++}
++
++/* [base, end) becomes a piece; it overlaps none. */
++static BOOL placed_ww_add( char *base, char *end )
++{
++    unsigned int i;
++
++    if (placed_ww_count == PLACED_WW_MAX) return FALSE;
++    i = placed_ww_first( base );
++    memmove( placed_ww + i + 1, placed_ww + i, (placed_ww_count - i) * sizeof(*placed_ww) );
++    placed_ww[i].base = base;
++    placed_ww[i].end = end;
++    placed_ww_count++;
++    return TRUE;
++}
++
++/* [base, end) is placed no longer; a piece across it is split. */
++static void placed_ww_remove( char *base, char *end )
++{
++    unsigned int i = placed_ww_first( base );
++
++    while (i < placed_ww_count && placed_ww[i].base < end)
++    {
++        struct placed_ww *p = &placed_ww[i];
++
++        if (p->base < base && p->end > end)
++        {
++            char *tail = p->end;
++            p->end = base;
++            if (!placed_ww_add( end, tail )) ERR( "too many pieces: %p-%p no longer watched\n", end, tail );
++            return;
++        }
++        if (p->base < base)
++        {
++            p->end = base;
++            i++;
++        }
++        else if (p->end > end)
++        {
++            p->base = end;
++            return;
++        }
++        else
++        {
++            memmove( p, p + 1, (placed_ww_count - i - 1) * sizeof(*p) );
++            placed_ww_count--;
++        }
++    }
++}
++
++
++/* A write fault in a placed piece that the handler cannot resolve: said once in a while on
++ * stderr (WINEDEBUG=-all keeps ERR quiet), the fault then goes to the program as an access
++ * violation instead of being retried forever. virtual_mutex is held. */
++static void placed_ww_fault_failed( void *page, BYTE vprot, int err, const char *what )
++{
++    static unsigned int count;
++
++    if (count++ % 1000) return;
++    fprintf( stderr, "wine: placed write watch: write fault at %p (vprot %#x) not resolved: %s%s%s (%u so far)\n",
++             page, vprot, what, err ? ": " : "", err ? strerror( err ) : "", count );
++}
++
++/* The same placed page faulted again right after its fault was resolved, many times in a row:
++ * its mapping does not take the protection ntdll gives it. virtual_mutex is held. */
++static BOOL placed_ww_spinning( void *page )
++{
++    static void *last;
++    static unsigned int times;
++
++    if (page != last)
++    {
++        last = page;
++        times = 0;
++        return FALSE;
++    }
++    return ++times >= 100000;
++}
++
++
+ /***********************************************************************
+  *           delete_view
+  *
+@@ -1466,6 +1629,7 @@ static void unregister_view( struct file_view *view )
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
++    placed_ww_remove( view->base, (char *)view->base + view->size );
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     set_page_vprot( view->base, view->size, 0 );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+@@ -1651,7 +1815,7 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
+-    if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
++    if ((!use_kernel_writewatch || placed_ww_overlaps( base, size )) && view->protect & VPROT_WRITEWATCH)
+     {
+         /* each page may need different protections depending on write watch flag */
+         set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH, ~vprot & ~VPROT_WRITEWATCH );
+@@ -1732,7 +1896,14 @@ static void reset_write_watches( void *base, SIZE_T size )
+ {
+     if (use_kernel_writewatch)
+     {
++        char *addr = base, *end = (char *)base + size, *start, *stop;
++
+         kernel_writewatch_reset( base, size );
++        for (; placed_ww_next( addr, end, &start, &stop ); addr = stop)
++        {
++            set_page_vprot_bits( start, stop - start, VPROT_WRITEWATCH, 0 );
++            mprotect_range( start, stop - start, 0, 0 );
++        }
+         if (!enable_write_exceptions) return;
+         if (!set_page_vprot_exec_write_protect( base, size )) return;
+     }
+@@ -2107,6 +2278,12 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
+ 
+     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
++    if (use_kernel_writewatch && placed_ww_overlaps( base, size ))
++    {
++        /* anonymous pages again: the kernel watches them (below) */
++        placed_ww_remove( base, base + size );
++        set_page_vprot_bits( base, size, 0, VPROT_WRITEWATCH );
++    }
+     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+     return STATUS_SUCCESS;
+@@ -4358,14 +4535,29 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+             }
+             else
+             {
+-                set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
+-                mprotect_range( page, host_page_size, 0, 0 );
++                char *start = page, *stop = page + host_page_size;
++
++                /* in a placed piece the whole block opens (placed_ww_block) */
++                if (placed_ww_count && placed_ww_overlaps( page, host_page_size ))
++                    placed_ww_piece_block( page, &start, &stop );
++                set_page_vprot_bits( start, stop - start, 0, VPROT_WRITEWATCH );
++                if (mprotect_range( start, stop - start, 0, 0 ) && placed_ww_overlaps( page, host_page_size ))
++                {
++                    /* the driver's page stays read-only: reporting success would fault forever */
++                    placed_ww_fault_failed( page, vprot, errno, "mprotect" );
++                    set_page_vprot_bits( start, stop - start, VPROT_WRITEWATCH, 0 );
++                    mutex_unlock( &virtual_mutex );
++                    rec->ExceptionCode = ret;
++                    return ret;
++                }
+             }
+         }
+         /* ignore fault if page is writable now */
+         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
+         {
+-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
++            if (placed_ww_count && placed_ww_overlaps( page, host_page_size ) && placed_ww_spinning( page ))
++                placed_ww_fault_failed( page, vprot, 0, "same page faults again and again" );
++            else if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
+                 ret = STATUS_SUCCESS;
+         }
+     }
+@@ -4486,7 +4678,7 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
+     int err = EFAULT;
+ 
+     ssize_t ret = read( fd, addr, size );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    if (ret != -1 || (use_kernel_writewatch && !placed_ww_count) || errno != EFAULT) return ret;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!check_write_access( addr, size, &has_write_watch ))
+@@ -4511,7 +4703,7 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
+     int err = EFAULT;
+ 
+     ssize_t ret = pread( fd, addr, size, offset );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    if (ret != -1 || (use_kernel_writewatch && !placed_ww_count) || errno != EFAULT) return ret;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!check_write_access( addr, size, &has_write_watch ))
+@@ -4537,7 +4729,7 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
+     int err = EFAULT;
+ 
+     ssize_t ret = recvmsg( fd, hdr, flags );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    if (ret != -1 || (use_kernel_writewatch && !placed_ww_count) || errno != EFAULT) return ret;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     for (i = 0; i < hdr->msg_iovlen; i++)
+@@ -6362,6 +6554,148 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+ }
+ 
+ 
++/* GetWriteWatch over a range with placed pieces: the kernel's answer for the rest, the pages'
++ * VPROT_WRITEWATCH for the pieces, in address order. virtual_mutex must be held by caller. */
++static void placed_ww_get( char *base, size_t size, void **addresses, ULONG_PTR *count, BOOL reset )
++{
++    char *addr = base, *end = base + size, *start, *stop;
++    ULONG_PTR pos = 0, n;
++
++    while (addr < end && pos < *count)
++    {
++        if (!placed_ww_next( addr, end, &start, &stop )) start = stop = end;
++        if (addr < start)
++        {
++            n = *count - pos;
++            kernel_get_write_watches( addr, start - addr, addresses + pos, &n, reset );
++            pos += n;
++            addr = start;
++            if (pos == *count) break;
++        }
++        if (start < stop)
++        {
++            while (addr < stop && pos < *count)
++            {
++                if (!(get_page_vprot( addr ) & VPROT_WRITEWATCH)) addresses[pos++] = addr;
++                addr += page_size;
++            }
++            if (reset && addr > start)
++            {
++                set_page_vprot_bits( start, addr - start, VPROT_WRITEWATCH, 0 );
++                mprotect_range( start, addr - start, 0, 0 );
++            }
++        }
++    }
++    *count = pos;
++}
++
++
++#define PLACED_WW_END     0
++#define PLACED_WW_PREPARE 1
++#define PLACED_WW_APPLY   2
++#define PLACED_WW_CANCEL  3
++
++/***********************************************************************
++ *           ntdll_placed_write_watch  (ntdll.so)
++ *
++ * win32u's placed host imports map driver memory over [base, base + size) of a view
++ * (wine-vulkan-placed-host-import.patch); the kernel's write watch sees no write to it. op:
++ *  PLACED_WW_PREPARE before the placed map: from now on the range is watched with page
++ *    protections (placed_ww above); the pages written since the last reset stay written;
++ *  PLACED_WW_APPLY after it: the watched pages lose PROT_WRITE again (the driver maps its
++ *    memory read-write);
++ *  PLACED_WW_CANCEL the placed map failed: back to the kernel's watch, which never stopped;
++ *  PLACED_WW_END the driver's pages went and anonymous read-write ones stand in: the kernel
++ *    watches them again, the pages written while placed stay written.
++ * Without kernel write watches the page protections are all there is: APPLY and END apply
++ * them again. A range outside a write-watched view is left alone (STATUS_INVALID_PARAMETER).
++ * Takes virtual_mutex: not to be called with it held.
++ */
++__attribute__((visibility("default")))
++NTSTATUS ntdll_placed_write_watch( void *ptr, SIZE_T size, ULONG op )
++{
++    char *base = ROUND_ADDR( ptr, host_page_mask ), *end, *addr, *start, *stop;
++    struct file_view *view;
++    NTSTATUS status = STATUS_SUCCESS;
++    sigset_t sigset;
++
++    size = ROUND_SIZE( ptr, size, host_page_mask );
++    end = base + size;
++    if (!size) return STATUS_INVALID_PARAMETER;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++
++    if (!(view = find_view( base, size )) || !(view->protect & VPROT_WRITEWATCH))
++        status = STATUS_INVALID_PARAMETER;
++    else if (!use_kernel_writewatch)
++    {
++        if (op == PLACED_WW_APPLY || op == PLACED_WW_END) mprotect_range( base, size, 0, 0 );
++    }
++    else if (op == PLACED_WW_PREPARE)
++    {
++        void *written[512];
++
++        placed_ww_init_block();
++
++        placed_ww_remove( base, end );
++        set_page_vprot_bits( base, size, VPROT_WRITEWATCH, 0 );
++        for (addr = base; addr < end;)
++        {
++            ULONG_PTR n = ARRAY_SIZE(written), i;
++
++            kernel_get_write_watches( addr, end - addr, written, &n, FALSE );
++            for (i = 0; i < n; i++)
++            {
++                /* whole blocks: so that the protection changes only at block edges */
++                placed_ww_block_of( written[i], base, end, &start, &stop );
++                set_page_vprot_bits( start, stop - start, 0, VPROT_WRITEWATCH );
++            }
++            if (n < ARRAY_SIZE(written)) break;
++            addr = (char *)written[n - 1] + page_size;
++        }
++        if (!placed_ww_add( base, end ))
++        {
++            set_page_vprot_bits( base, size, 0, VPROT_WRITEWATCH );
++            status = STATUS_NO_MEMORY;
++        }
++        TRACE( "%p-%p: watched with page protections\n", base, end );
++    }
++    else if (op == PLACED_WW_APPLY)
++    {
++        for (addr = base; placed_ww_next( addr, end, &start, &stop ); addr = stop)
++            mprotect_range( start, stop - start, 0, 0 );
++    }
++    else
++    {
++        for (addr = base; placed_ww_next( addr, end, &start, &stop ); addr = stop)
++        {
++            if (op == PLACED_WW_END)
++            {
++                char *page;
++
++                kernel_writewatch_register_range( view, start, stop - start );
++                /* a write marks them written; only where the caller's read-write stand-in is
++                 * still writable by the pages' protection (nothing protected them since) */
++                for (page = start; page < stop; page += host_page_size)
++                {
++                    BYTE vprot = get_page_vprot( page );
++                    if ((vprot & (VPROT_WRITEWATCH | VPROT_COMMITTED)) == VPROT_COMMITTED &&
++                        (get_unix_prot( vprot ) & PROT_WRITE))
++                        __atomic_fetch_or( (volatile char *)page, 0, __ATOMIC_SEQ_CST );
++                }
++            }
++            set_page_vprot_bits( start, stop - start, 0, VPROT_WRITEWATCH );
++            mprotect_range( start, stop - start, 0, 0 );
++        }
++        placed_ww_remove( base, end );
++        TRACE( "%p-%p: watched by the kernel again\n", base, end );
++    }
++
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++
+ /***********************************************************************
+  *             NtGetWriteWatch   (NTDLL.@)
+  *             ZwGetWriteWatch   (NTDLL.@)
+@@ -6388,7 +6722,7 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+ 
+     if (is_write_watch_range( base, size ))
+     {
+-        if (use_kernel_writewatch && !enable_write_exceptions)
++        if (use_kernel_writewatch && !enable_write_exceptions && !placed_ww_overlaps( base, size ))
+         {
+             server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+             kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
+@@ -6399,7 +6733,9 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+         char *addr = base;
+         char *end = addr + size;
+ 
+-        if (use_kernel_writewatch)
++        if (use_kernel_writewatch && placed_ww_overlaps( base, size ))
++            placed_ww_get( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
++        else if (use_kernel_writewatch)
+             kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
+         else
+         {

@@ -1,0 +1,60 @@
+--- a/libs/vkd3d/command.c	2026-11-29 12:48:44.670659882 +0100
++++ b/libs/vkd3d/command.c	2026-11-29 12:48:44.891446732 +0100
+@@ -25517,6 +25517,27 @@
+ 
+     for (i = 0; i < pool->query_heaps_count; i++)
+         d3d12_command_queue_init_query_heap(device, cmd, pool->query_heaps[i]);
++
++    /* Everything above happens before every later command on this queue: the submit
++     * that follows on the same queue then needs no semaphore wait for it (see
++     * d3d12_command_queue_execute), which cost the card a scheduling bubble at every
++     * ExecuteCommandLists while descriptor QA writes its timestamp here. */
++    {
++        VkMemoryBarrier2 all_barrier;
++        VkDependencyInfo all_dep;
++
++        memset(&all_barrier, 0, sizeof(all_barrier));
++        all_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++        all_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++        all_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++        all_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++        all_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        memset(&all_dep, 0, sizeof(all_dep));
++        all_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++        all_dep.memoryBarrierCount = 1;
++        all_dep.pMemoryBarriers = &all_barrier;
++        VK_CALL(vkCmdPipelineBarrier2(cmd, &all_dep));
++    }
+     VK_CALL(vkEndCommandBuffer(cmd));
+ 
+     *vk_cmd_buffer = cmd;
+@@ -25833,7 +25854,9 @@
+         for (i = 0; i < cmd_count; i++)
+             exec->cmd[cmd_index + i].deviceMask = 0;
+ 
+-        if (transition_cmd->commandBuffer && is_first)
++        /* On the same queue the transition command buffer's closing barrier orders it
++         * before this; a semaphore wait only across queues. */
++        if (transition_cmd->commandBuffer && is_first && (serialize_transition || fallback))
+         {
+             submit->waitSemaphoreInfoCount = 1;
+             submit->pWaitSemaphoreInfos = transition_semaphore;
+@@ -25882,7 +25905,8 @@
+         /* Prefer binary semaphore since timeline signal -> wait pair can cause scheduling bubbles.
+          * Binary semaphores tend to be more well-behaved here since they can lower to kernel primitives
+          * more easily. Must happen after setting up waits to track the binary semaphore state correctly. */
+-        if (command_queue->serializing_semaphore && is_last)
++        /* Only after a fallback queue submit: on the same queue, submissions are in order. */
++        if (command_queue->serializing_semaphore && is_last && fallback)
+         {
+             binary_semaphore_info = &signal_semaphore_infos[submit->signalSemaphoreInfoCount++];
+             binary_semaphore_info->sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+@@ -25922,7 +25946,7 @@
+         /* If serializing binary semaphore is not used, the serializing command buffer is always executed on the expected
+          * queue at the end. If it is used, the last fallback queue submission signals the binary semaphore,
+          * so it will serialize with next queue submission that is on the proper queue. */
+-        command_queue->serializing_semaphore_signaled = command_queue->serializing_semaphore && is_last;
++        command_queue->serializing_semaphore_signaled = command_queue->serializing_semaphore && is_last && fallback;
+         need_fallback_wait_semaphore = fallback;
+ 
+         memset(submit_desc, 0, sizeof(submit_desc));

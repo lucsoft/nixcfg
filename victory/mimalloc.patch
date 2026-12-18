@@ -1,0 +1,113 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e0f6054..7dc1e10 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -248,6 +248,15 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "linux-raw-sys"
+ version = "0.12.1"
+@@ -275,6 +284,15 @@ version = "2.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "nu-ansi-term"
+ version = "0.50.3"
+@@ -677,6 +695,7 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "blake3",
++ "mimalloc",
+  "tempfile",
+  "tracing",
+  "victory-core",
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index 1d70373..83576d7 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -31,6 +31,7 @@ diagnostics = []
+ workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
++mimalloc = { version = "0.1", default-features = false }
+ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+ windows = { workspace = true, features = [
+     "Win32_Graphics_Direct3D",
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 5afa502..8433f9e 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -439,16 +439,23 @@ fn big_blocks() -> String {
+     if text.is_empty() { "none".into() } else { text.join(", ") }
+ }
+ 
+-/// The system's allocator with every block counted in [`OWN`] (two atomic
+-/// additions per allocation and per release: diagnostics builds only).
++/// The allocator under [`Counting`]: mimalloc, whose threads keep caches
++/// of their own. The system's heap (Wine's) takes one lock for every block
++/// of a size it has not moved to its lock-free bins: eight recording threads
++/// waited on it, and allocating was a fifth of what they ran on the path to
++/// the card's next job (systrace p1sys, 2026-11-29).
++static UNDER: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
++/// [`UNDER`] with every block counted in [`OWN`] (two atomic additions per
++/// allocation and per release, in the thread's own set).
+ struct Counting;
+ 
+-// SAFETY: every call goes to the system's allocator unchanged; only
+-// counters are kept beside it.
++// SAFETY: every call goes to [`UNDER`] unchanged; only counters are kept
++// beside it.
+ unsafe impl std::alloc::GlobalAlloc for Counting {
+     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc(layout) };
++        let at = unsafe { UNDER.alloc(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -458,7 +465,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+ 
+     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
++        let at = unsafe { UNDER.alloc_zeroed(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -470,12 +477,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+         own(layout.size(), false);
+         big(at, layout.size(), false);
+         // SAFETY: the caller's contract, passed on.
+-        unsafe { std::alloc::System.dealloc(at, layout) };
++        unsafe { UNDER.dealloc(at, layout) };
+     }
+ 
+     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
++        let moved = unsafe { UNDER.realloc(at, layout, size) };
+         if !moved.is_null() {
+             own(layout.size(), false);
+             own(size, true);

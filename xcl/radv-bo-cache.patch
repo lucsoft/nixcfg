@@ -1,0 +1,698 @@
+diff -ru a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c	2026-12-13 04:51:15.828741146 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c	2026-12-13 16:39:36.665379710 +0100
+@@ -14,6 +14,8 @@
+ #include "tools/radv_debug.h"
+ #include "radv_amdgpu_bo.h"
+ 
++#include <dlfcn.h>
++#include <execinfo.h>
+ #include <inttypes.h>
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -27,6 +29,9 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++#include "util/u_debug.h"
++#include <string.h>
++#include <time.h>
+ 
+ static void radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+ 
+@@ -364,12 +369,406 @@
+    FREE(bo);
+ }
+ 
++static void radv_amdgpu_winsys_bo_free(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo);
++
++/* Command-buffer BOs: an IB (radv_amdgpu_cs_bo_create) or an upload buffer
++ * (radv_cmd_buffer_resize_upload_buf). vkd3d-proton's command pool trim destroys them by the
++ * hundred and RADV's next command buffers create the same sizes again: each create maps the BO
++ * (mmap) and each destroy unmaps it (munmap), both writers of the process's mmap lock, which
++ * Wine's write watches (PAGEMAP_SCAN) read under. Kept here mapped instead, up to
++ * RADV_BO_CACHE_MB, and handed out again on an exact match (size, alignment, domain, flags,
++ * priority). Vulkan destroys command buffers only when no submission uses them any more, but
++ * a layer above may not keep to that, and without the cache the kernel's references keep such
++ * a BO alive until the GPU is done: so a kept BO is handed out again only once it is idle, and
++ * busy ones are counted (logged at each power of two). Idle by RADV_BO_CACHE_IDLE: "wait" (default)
++ * asks the kernel (GEM_WAIT_IDLE, timeout 0: exact for every submission that has reached it),
++ * "serial" compares the rings' user fences with their sequence numbers at destroy (no ioctl;
++ * stricter; off after a gang submit), "both" asks the kernel and counts where serial differs.
++ * RADV_BO_CACHE_CLASSES=all|upload|cs picks what is kept. Diagnostics: each BO destroyed while
++ * busy is reported with class, size and call site (first RADV_BO_CACHE_DIAG=32 on stderr), and
++ * RADV_BO_CACHE_LOG=<path> writes every keep / reuse / skip / evict with its VA to <path>.<pid>.
++ * Local BOs (VM_ALWAYS_VALID) are not kept: their idleness is the whole VM's. */
++static unsigned
++radv_amdgpu_bo_cache_class(unsigned priority)
++{
++   return priority == RADV_BO_PRIORITY_CS              ? RADV_BO_CACHE_CLASS_CS
++          : priority == RADV_BO_PRIORITY_UPLOAD_BUFFER ? RADV_BO_CACHE_CLASS_UPLOAD
++                                                       : 0;
++}
++
++static bool
++radv_amdgpu_bo_cacheable(const struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_winsys_bo *bo)
++{
++   return ws->bo_cache.max_bytes && !bo->base.is_virtual && !bo->base.is_local && bo->cpu_map && !ws->debug_all_bos &&
++          !ws->debug_log_bos && !ws->debug_vm && bo->base.size <= ws->bo_cache.max_bytes / 4 &&
++          (radv_amdgpu_bo_cache_class(bo->priority) & ws->bo_cache.classes) &&
++          (bo->flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !(bo->flags & RADEON_FLAG_REPLAYABLE);
++}
++
++static const char *
++radv_amdgpu_bo_cache_class_name(unsigned priority)
++{
++   return priority == RADV_BO_PRIORITY_CS ? "cs" : "upload";
++}
++
++void
++radv_amdgpu_bo_cache_init(struct radv_amdgpu_winsys *ws)
++{
++   simple_mtx_init(&ws->bo_cache.lock, mtx_plain);
++   simple_mtx_init(&ws->bo_cache.log_lock, mtx_plain);
++   simple_mtx_init(&ws->bo_cache.rings.lock, mtx_plain);
++   list_inithead(&ws->bo_cache.list);
++   ws->bo_cache.max_bytes = (uint64_t)debug_get_num_option("RADV_BO_CACHE_MB", 256) << 20;
++
++   const char *classes = getenv("RADV_BO_CACHE_CLASSES");
++   ws->bo_cache.classes = RADV_BO_CACHE_CLASS_CS | RADV_BO_CACHE_CLASS_UPLOAD;
++   if (classes && !strcmp(classes, "upload"))
++      ws->bo_cache.classes = RADV_BO_CACHE_CLASS_UPLOAD;
++   else if (classes && !strcmp(classes, "cs"))
++      ws->bo_cache.classes = RADV_BO_CACHE_CLASS_CS;
++   else if (classes && strcmp(classes, "all"))
++      fprintf(stderr, "radv/amdgpu: bo cache: RADV_BO_CACHE_CLASSES=%s unknown (all|upload|cs), using all\n", classes);
++
++   const char *idle = getenv("RADV_BO_CACHE_IDLE");
++   ws->bo_cache.idle_mode = RADV_BO_CACHE_IDLE_WAIT;
++   if (idle && !strcmp(idle, "serial"))
++      ws->bo_cache.idle_mode = RADV_BO_CACHE_IDLE_SERIAL;
++   else if (idle && !strcmp(idle, "both"))
++      ws->bo_cache.idle_mode = RADV_BO_CACHE_IDLE_BOTH;
++   else if (idle && strcmp(idle, "wait"))
++      fprintf(stderr, "radv/amdgpu: bo cache: RADV_BO_CACHE_IDLE=%s unknown (wait|serial|both), using wait\n", idle);
++   ws->bo_cache.destroy_check = ws->bo_cache.idle_mode != RADV_BO_CACHE_IDLE_SERIAL ||
++                                debug_get_bool_option("RADV_BO_CACHE_DESTROY_CHECK", false);
++   ws->bo_cache.diag_left = debug_get_num_option("RADV_BO_CACHE_DIAG", 32);
++
++   const char *log = getenv("RADV_BO_CACHE_LOG");
++   if (log && *log && ws->bo_cache.max_bytes) {
++      char path[4096];
++      snprintf(path, sizeof(path), "%s.%d", log, (int)getpid());
++      ws->bo_cache.log = fopen(path, "w");
++      if (ws->bo_cache.log) {
++         setvbuf(ws->bo_cache.log, NULL, _IOFBF, 1 << 20);
++         struct timespec rt;
++         clock_gettime(CLOCK_REALTIME, &rt);
++         /* t in the lines: CLOCK_MONOTONIC ns (the kernel log's clock is CLOCK_BOOTTIME) */
++         fprintf(ws->bo_cache.log,
++                 "# radv bo cache log: T0 monotonic_ns %" PRIu64 " realtime %lld.%09ld\n"
++                 "# I t va size class busy = kept | H t va size class = handed out again | S t va size class = skipped busy\n"
++                 "# E t va size class = evicted (freed) | D t va size class frames... = destroyed while busy\n",
++                 os_time_get_nano(), (long long)rt.tv_sec, rt.tv_nsec);
++         fflush(ws->bo_cache.log);
++      } else {
++         fprintf(stderr, "radv/amdgpu: bo cache: cannot open %s\n", path);
++      }
++   }
++
++   if (ws->bo_cache.max_bytes)
++      fprintf(stderr, "radv/amdgpu: bo cache: %" PRIu64 " MB, classes %s, idle check %s%s%s\n",
++              ws->bo_cache.max_bytes >> 20,
++              ws->bo_cache.classes == RADV_BO_CACHE_CLASS_UPLOAD ? "upload"
++              : ws->bo_cache.classes == RADV_BO_CACHE_CLASS_CS   ? "cs"
++                                                                 : "all",
++              ws->bo_cache.idle_mode == RADV_BO_CACHE_IDLE_SERIAL ? "serial"
++              : ws->bo_cache.idle_mode == RADV_BO_CACHE_IDLE_BOTH ? "both"
++                                                                  : "wait",
++              ws->bo_cache.destroy_check ? ", destroy check" : "", ws->bo_cache.log ? ", log" : "");
++}
++
++void
++radv_amdgpu_bo_cache_finish(struct radv_amdgpu_winsys *ws)
++{
++   radv_amdgpu_bo_cache_flush(ws, 0);
++   if (getenv("RADV_BO_CACHE_STATS") || ws->bo_cache.log) {
++      char line[512];
++      snprintf(line, sizeof(line),
++               "radv/amdgpu: bo cache: %" PRIu64 " hits, %" PRIu64 " misses, %" PRIu64 " evicted, %" PRIu64
++               " destroyed busy, %" PRIu64 " skipped busy, serial: %" PRIu64 " busy, %" PRIu64 " wrong, %" PRIu64
++               " stricter%s\n",
++               ws->bo_cache.hits, ws->bo_cache.misses, ws->bo_cache.evicted, ws->bo_cache.destroyed_busy,
++               ws->bo_cache.skipped_busy, ws->bo_cache.serial_busy, ws->bo_cache.serial_wrong,
++               ws->bo_cache.serial_strict, ws->bo_cache.rings.off ? " (rings off: kernel check)" : "");
++      fputs(line, stderr);
++      if (ws->bo_cache.log)
++         fprintf(ws->bo_cache.log, "# %s", line);
++   }
++   if (ws->bo_cache.log)
++      fclose(ws->bo_cache.log);
++   ws->bo_cache.log = NULL;
++   simple_mtx_destroy(&ws->bo_cache.rings.lock);
++   simple_mtx_destroy(&ws->bo_cache.log_lock);
++   simple_mtx_destroy(&ws->bo_cache.lock);
++}
++
++/* one event line in RADV_BO_CACHE_LOG; flushed every 4096 lines and at each busy event */
++static void
++radv_amdgpu_bo_cache_log(struct radv_amdgpu_winsys *ws, char kind, const struct radv_amdgpu_winsys_bo *bo, int busy,
++                         const char *tail)
++{
++   if (!ws->bo_cache.log)
++      return;
++   simple_mtx_lock(&ws->bo_cache.log_lock);
++   fprintf(ws->bo_cache.log, "%c %" PRIu64 " 0x%" PRIx64 " %" PRIu64 " %s", kind, os_time_get_nano(), bo->base.va,
++           bo->base.size, radv_amdgpu_bo_cache_class_name(bo->priority));
++   if (busy >= 0)
++      fprintf(ws->bo_cache.log, " %d", busy);
++   if (tail)
++      fprintf(ws->bo_cache.log, " %s", tail);
++   fputc('\n', ws->bo_cache.log);
++   if (kind == 'D' || kind == 'S' || !(++ws->bo_cache.log_lines & 4095))
++      fflush(ws->bo_cache.log);
++   simple_mtx_unlock(&ws->bo_cache.log_lock);
++}
++
++void
++radv_amdgpu_bo_cache_flush(struct radv_amdgpu_winsys *ws, uint64_t keep_bytes)
++{
++   for (;;) {
++      struct radv_amdgpu_winsys_bo *old = NULL;
++      simple_mtx_lock(&ws->bo_cache.lock);
++      if (ws->bo_cache.bytes > keep_bytes && !list_is_empty(&ws->bo_cache.list)) {
++         old = list_last_entry(&ws->bo_cache.list, struct radv_amdgpu_winsys_bo, cache_link);
++         list_del(&old->cache_link);
++         ws->bo_cache.bytes -= old->base.size;
++         ws->bo_cache.evicted++;
++      }
++      simple_mtx_unlock(&ws->bo_cache.lock);
++      if (!old)
++         return;
++      radv_amdgpu_bo_cache_log(ws, 'E', old, -1, NULL);
++      radv_amdgpu_winsys_bo_free(ws, old);
++   }
++}
++
++static bool
++radv_amdgpu_bo_busy(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
++{
++   bool busy = true;
++   if (ac_drm_bo_wait_for_idle(ws->dev, bo->bo, 0, &busy))
++      return true;
++   return busy;
++}
++
++/* (serial mode) at destroy: the last submitted sequence number of every tracked ring. Whatever
++ * used the BO was submitted before it was destroyed, so once each ring's user fence has passed its
++ * number here, the BO is idle; stricter than the kernel's answer (other work on the rings counts
++ * too), never laxer, as long as every submission is on a tracked ring and its user fence covers it
++ * (not so for a gang: rings.off). */
++static void
++radv_amdgpu_bo_cache_snapshot(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
++{
++   simple_mtx_lock(&ws->bo_cache.rings.lock);
++   if (ws->bo_cache.rings.off) {
++      bo->cache_nseq = 0xff;
++   } else {
++      bo->cache_nseq = ws->bo_cache.rings.count;
++      for (unsigned i = 0; i < ws->bo_cache.rings.count; i++) {
++         bo->cache_gen[i] = ws->bo_cache.rings.gen[i];
++         bo->cache_seq[i] = ws->bo_cache.rings.last[i] ? p_atomic_read(ws->bo_cache.rings.last[i]) : 0;
++      }
++   }
++   simple_mtx_unlock(&ws->bo_cache.rings.lock);
++}
++
++/* (serial mode) 1 busy, 0 idle, -1 not tracked (ask the kernel) */
++static int
++radv_amdgpu_bo_serial_busy(struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_winsys_bo *bo)
++{
++   int busy = 0;
++   simple_mtx_lock(&ws->bo_cache.rings.lock);
++   if (bo->cache_nseq == 0xff || ws->bo_cache.rings.off) {
++      busy = -1;
++   } else {
++      for (unsigned i = 0; i < bo->cache_nseq; i++) {
++         /* a ring whose context is gone (slot cleared or given to another) has nothing left running */
++         if (!bo->cache_seq[i] || bo->cache_gen[i] != ws->bo_cache.rings.gen[i] || !ws->bo_cache.rings.done[i])
++            continue;
++         if (p_atomic_read(ws->bo_cache.rings.done[i]) < bo->cache_seq[i]) {
++            busy = 1;
++            break;
++         }
++      }
++   }
++   simple_mtx_unlock(&ws->bo_cache.rings.lock);
++   return busy;
++}
++
++/* is the kept BO still in use: by the mode's check (counts under the cache lock by the caller) */
++static bool
++radv_amdgpu_bo_cache_busy(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo, int *serial_out)
++{
++   *serial_out = -1;
++   if (ws->bo_cache.idle_mode == RADV_BO_CACHE_IDLE_WAIT)
++      return radv_amdgpu_bo_busy(ws, bo);
++   const int serial = radv_amdgpu_bo_serial_busy(ws, bo);
++   *serial_out = serial;
++   if (ws->bo_cache.idle_mode == RADV_BO_CACHE_IDLE_SERIAL && serial >= 0)
++      return serial;
++   return radv_amdgpu_bo_busy(ws, bo);
++}
++
++/* (under the cache lock) a busy count reached a power of two: worth a line */
++static void
++radv_amdgpu_bo_cache_note_busy(struct radv_amdgpu_winsys *ws, uint64_t n)
++{
++   if (util_is_power_of_two_nonzero64(n))
++      fprintf(stderr,
++              "radv/amdgpu: bo cache: %" PRIu64 " destroyed busy, %" PRIu64 " skipped busy (%" PRIu64 " hits, %" PRIu64
++              " misses)\n",
++              ws->bo_cache.destroyed_busy, ws->bo_cache.skipped_busy, ws->bo_cache.hits, ws->bo_cache.misses);
++}
++
++/* A kept-to-be BO is still busy at destroy: who let it go. Frames as <module>+<offset> (static
++ * functions have no dynamic symbol; resolve against the .so's symtab), the first RADV_BO_CACHE_DIAG
++ * times on stderr, always in the log. */
++static void
++radv_amdgpu_bo_cache_diag(struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_winsys_bo *bo, uint64_t n,
++                          bool to_stderr)
++{
++   void *frames[10];
++   const int count = backtrace(frames, ARRAY_SIZE(frames));
++   char buf[2048];
++   size_t len = 0;
++   for (int i = 1; i < count && len < sizeof(buf) - 160; i++) {
++      Dl_info info;
++      if (dladdr(frames[i], &info) && info.dli_fname) {
++         const char *base = strrchr(info.dli_fname, '/');
++         base = base ? base + 1 : info.dli_fname;
++         len += snprintf(buf + len, sizeof(buf) - len, "%s%s+0x%" PRIxPTR "%s%s", i > 1 ? " <- " : "", base,
++                         (uintptr_t)frames[i] - (uintptr_t)info.dli_fbase, info.dli_sname ? ":" : "",
++                         info.dli_sname ? info.dli_sname : "");
++      } else {
++         len += snprintf(buf + len, sizeof(buf) - len, "%s%p", i > 1 ? " <- " : "", frames[i]);
++      }
++   }
++   if (to_stderr)
++      fprintf(stderr,
++              "radv/amdgpu: bo cache: destroyed busy #%" PRIu64 ": %s, %" PRIu64 " bytes, domain 0x%x, flags 0x%x, va 0x%" PRIx64
++              ", from %s\n",
++              n, radv_amdgpu_bo_cache_class_name(bo->priority), bo->base.size, bo->base.initial_domain, bo->flags,
++              bo->base.va, buf);
++   radv_amdgpu_bo_cache_log(ws, 'D', bo, -1, buf);
++}
++
++static struct radv_amdgpu_winsys_bo *
++radv_amdgpu_bo_cache_take(struct radv_amdgpu_winsys *ws, uint64_t size, unsigned alignment,
++                          enum radeon_bo_domain domain, enum radeon_bo_flag flags, unsigned priority)
++{
++   struct radv_amdgpu_winsys_bo *hit = NULL;
++
++   if (!ws->bo_cache.max_bytes || !(radv_amdgpu_bo_cache_class(priority) & ws->bo_cache.classes))
++      return NULL;
++
++   /* busy matches are set aside (out of the list, so the next search passes them) and put back */
++   struct list_head busy;
++   list_inithead(&busy);
++   uint64_t busy_bytes = 0;
++   unsigned serial_busy = 0, serial_wrong = 0, serial_strict = 0;
++   for (unsigned tries = 0; tries < 8 && !hit; tries++) {
++      struct radv_amdgpu_winsys_bo *match = NULL;
++      simple_mtx_lock(&ws->bo_cache.lock);
++      list_for_each_entry (struct radv_amdgpu_winsys_bo, bo, &ws->bo_cache.list, cache_link) {
++         if (bo->base.size == size && bo->alignment == alignment && bo->base.initial_domain == domain &&
++             bo->flags == flags && bo->priority == priority) {
++            list_del(&bo->cache_link);
++            ws->bo_cache.bytes -= bo->base.size;
++            match = bo;
++            break;
++         }
++      }
++      simple_mtx_unlock(&ws->bo_cache.lock);
++      if (!match)
++         break;
++      int serial;
++      const bool is_busy = radv_amdgpu_bo_cache_busy(ws, match, &serial);
++      serial_busy += serial == 1;
++      if (ws->bo_cache.idle_mode == RADV_BO_CACHE_IDLE_BOTH && serial >= 0) {
++         serial_wrong += !serial && is_busy;
++         serial_strict += serial && !is_busy;
++      }
++      if (is_busy) {
++         list_addtail(&match->cache_link, &busy);
++         busy_bytes += match->base.size;
++      } else {
++         hit = match;
++      }
++   }
++
++   simple_mtx_lock(&ws->bo_cache.lock);
++   ws->bo_cache.serial_busy += serial_busy;
++   ws->bo_cache.serial_wrong += serial_wrong;
++   ws->bo_cache.serial_strict += serial_strict;
++   if (serial_wrong)
++      fprintf(stderr, "radv/amdgpu: bo cache: serial check said idle, the kernel busy (%" PRIu64 " times)\n",
++              ws->bo_cache.serial_wrong);
++   if (!list_is_empty(&busy)) {
++      list_for_each_entry_safe (struct radv_amdgpu_winsys_bo, bo, &busy, cache_link) {
++         list_del(&bo->cache_link);
++         list_add(&bo->cache_link, &ws->bo_cache.list);
++         ws->bo_cache.skipped_busy++;
++         /* (under the cache lock: once unlocked, another thread may take or evict it; lock order cache -> log) */
++         radv_amdgpu_bo_cache_log(ws, 'S', bo, -1, NULL);
++         /* the serial mode skips by its own (stricter) check: no news there */
++         if (ws->bo_cache.idle_mode != RADV_BO_CACHE_IDLE_SERIAL)
++            radv_amdgpu_bo_cache_note_busy(ws, ws->bo_cache.skipped_busy);
++      }
++      ws->bo_cache.bytes += busy_bytes;
++   }
++   if (hit)
++      ws->bo_cache.hits++;
++   else
++      ws->bo_cache.misses++;
++   simple_mtx_unlock(&ws->bo_cache.lock);
++
++   if (hit)
++      radv_amdgpu_bo_cache_log(ws, 'H', hit, -1, NULL);
++   return hit;
++}
++
+ static void
+ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+ {
+    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+    struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
+ 
++   if (radv_amdgpu_bo_cacheable(ws, bo)) {
++      if (ws->bo_cache.idle_mode != RADV_BO_CACHE_IDLE_WAIT)
++         radv_amdgpu_bo_cache_snapshot(ws, bo);
++      const bool busy = ws->bo_cache.destroy_check && radv_amdgpu_bo_busy(ws, bo);
++      uint64_t n = 0;
++      bool diag = false;
++      simple_mtx_lock(&ws->bo_cache.lock);
++      if (busy) {
++         n = ++ws->bo_cache.destroyed_busy;
++         radv_amdgpu_bo_cache_note_busy(ws, n);
++         if (ws->bo_cache.diag_left) {
++            ws->bo_cache.diag_left--;
++            diag = true;
++         }
++      }
++      simple_mtx_unlock(&ws->bo_cache.lock);
++      /* (before it is in the list: nobody else can take or free it yet) */
++      if (busy && (diag || ws->bo_cache.log))
++         radv_amdgpu_bo_cache_diag(ws, bo, n, diag);
++      radv_amdgpu_bo_cache_log(ws, 'I', bo, busy, NULL);
++      simple_mtx_lock(&ws->bo_cache.lock);
++      list_add(&bo->cache_link, &ws->bo_cache.list);
++      ws->bo_cache.bytes += bo->base.size;
++      const bool over = ws->bo_cache.bytes > ws->bo_cache.max_bytes;
++      simple_mtx_unlock(&ws->bo_cache.lock);
++      if (over)
++         radv_amdgpu_bo_cache_flush(ws, ws->bo_cache.max_bytes);
++      return;
++   }
++
++   radv_amdgpu_winsys_bo_free(ws, bo);
++}
++
++static void
++radv_amdgpu_winsys_bo_free(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
++{
++   struct radeon_winsys *_ws = &ws->base;
++   struct radeon_winsys_bo *_bo = &bo->base;
++
+    radv_amdgpu_log_bo(ws, bo, true);
+ 
+    if (bo->base.is_virtual) {
+@@ -539,6 +938,14 @@
+     */
+    *out_bo = NULL;
+ 
++   if (!replay_address) {
++      struct radv_amdgpu_winsys_bo *kept = radv_amdgpu_bo_cache_take(ws, size, alignment, initial_domain, flags, priority);
++      if (kept) {
++         *out_bo = &kept->base;
++         return VK_SUCCESS;
++      }
++   }
++
+    bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
+    if (!bo) {
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -668,6 +1075,7 @@
+    bo->base.initial_domain = initial_domain;
+    bo->base.use_global_list = false;
+    bo->priority = priority;
++   bo->alignment = alignment;
+    bo->cpu_map = NULL;
+    bo->base.obj_id = (uintptr_t)(buf_handle.abo);
+    bo->flags = flags;
+diff -ru a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h	2026-12-13 04:51:15.835962028 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h	2026-12-13 16:39:36.665506351 +0100
+@@ -37,8 +37,21 @@
+    void *cpu_map;
+ 
+    bool emulate_sparse_residency;
++
++   /* In ws->bo_cache while destroyed but kept (still mapped) for the next create of its kind. */
++   struct list_head cache_link;
++   unsigned alignment;
++   /* serial idle check: per tracked ring (ws->bo_cache.rings) its generation and last submitted
++    * sequence number when this BO was destroyed; cache_nseq 0xff: not tracked, ask the kernel */
++   uint8_t cache_nseq;
++   uint32_t cache_gen[RADV_BO_CACHE_RINGS];
++   uint64_t cache_seq[RADV_BO_CACHE_RINGS];
+ };
+ 
++void radv_amdgpu_bo_cache_flush(struct radv_amdgpu_winsys *ws, uint64_t keep_bytes);
++void radv_amdgpu_bo_cache_init(struct radv_amdgpu_winsys *ws);
++void radv_amdgpu_bo_cache_finish(struct radv_amdgpu_winsys *ws);
++
+ static inline struct radv_amdgpu_winsys_bo *
+ radv_amdgpu_winsys_bo(struct radeon_winsys_bo *bo)
+ {
+diff -ru a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c	2026-12-13 16:39:36.663551806 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c	2026-12-13 16:39:36.665561766 +0100
+@@ -992,10 +992,42 @@
+    return VK_SUCCESS;
+ }
+ 
++/* BO cache serial check: the first submission to a ring tracks it (its last sequence number and
++ * the user fence the kernel writes there when a job is done: QWORD[0] of the ring's 4) */
++static void
++radv_amdgpu_ctx_track_ring(struct radv_amdgpu_ctx *ctx, unsigned ip, unsigned ring)
++{
++   struct radv_amdgpu_winsys *ws = ctx->ws;
++   simple_mtx_lock(&ws->bo_cache.rings.lock);
++   unsigned slot = RADV_BO_CACHE_RINGS;
++   if (ctx->fence_map) {
++      for (slot = 0; slot < RADV_BO_CACHE_RINGS; slot++) {
++         if (slot >= ws->bo_cache.rings.count || !ws->bo_cache.rings.last[slot])
++            break;
++      }
++   }
++   if (slot < RADV_BO_CACHE_RINGS) {
++      ws->bo_cache.rings.gen[slot]++;
++      ws->bo_cache.rings.last[slot] = &ctx->last_submission[ip][ring].fence.fence;
++      ws->bo_cache.rings.done[slot] = ctx->fence_map + (ip * MAX_RINGS_PER_TYPE + ring) * 4;
++      if (slot >= ws->bo_cache.rings.count)
++         ws->bo_cache.rings.count = slot + 1;
++      ctx->cache_slot[ip][ring] = slot + 1;
++   } else {
++      if (!ws->bo_cache.rings.off)
++         fprintf(stderr, "radv/amdgpu: bo cache: ring not tracked (ip %u ring %u), serial check off\n", ip, ring);
++      ws->bo_cache.rings.off = true;
++      ctx->cache_slot[ip][ring] = 0xff;
++   }
++   simple_mtx_unlock(&ws->bo_cache.rings.lock);
++}
++
+ static void
+ radv_assign_last_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request *request)
+ {
+    radv_amdgpu_request_to_fence(ctx, &ctx->last_submission[request->ip_type][request->ring], request);
++   if (ctx->ws->bo_cache.idle_mode != RADV_BO_CACHE_IDLE_WAIT && !ctx->cache_slot[request->ip_type][request->ring])
++      radv_amdgpu_ctx_track_ring(ctx, request->ip_type, request->ring);
+ }
+ 
+ static unsigned
+@@ -1033,6 +1065,20 @@
+    struct radv_amdgpu_cs *last_cs = radv_amdgpu_cs(cs_array[cs_count - 1]);
+    struct radv_amdgpu_winsys *ws = last_cs->ws;
+ 
++   /* BO cache serial check: the leader's user fence does not cover a gang's followers */
++   if (ws->bo_cache.idle_mode != RADV_BO_CACHE_IDLE_WAIT && !ws->bo_cache.rings.off) {
++      for (unsigned i = 0; i + 1 < cs_count; i++) {
++         if (radv_amdgpu_cs(cs_array[i])->hw_ip != last_cs->hw_ip) {
++            simple_mtx_lock(&ws->bo_cache.rings.lock);
++            if (!ws->bo_cache.rings.off)
++               fprintf(stderr, "radv/amdgpu: bo cache: gang submit, serial check off\n");
++            ws->bo_cache.rings.off = true;
++            simple_mtx_unlock(&ws->bo_cache.rings.lock);
++            break;
++         }
++      }
++   }
++
+    const unsigned num_ibs = radv_amdgpu_count_submitted_ibs(cs_array, cs_count, initial_preamble_count,
+                                                             continue_preamble_count, postamble_count);
+    const unsigned ib_array_size = MIN2(RADV_MAX_IBS_PER_SUBMIT, num_ibs);
+@@ -1567,6 +1613,13 @@
+       goto fail_alloc;
+    }
+ 
++   if (ws->bo_cache.idle_mode != RADV_BO_CACHE_IDLE_WAIT) {
++      /* (the fence BO may come out of the BO cache: no stale sequence numbers) */
++      ctx->fence_map = ws->base.buffer_map(&ws->base, ctx->fence_bo, false, NULL);
++      if (ctx->fence_map)
++         memset(ctx->fence_map, 0, 4096);
++   }
++
+    *rctx = (struct radeon_winsys_ctx *)ctx;
+    return VK_SUCCESS;
+ 
+@@ -1589,6 +1642,18 @@
+       }
+    }
+ 
++   simple_mtx_lock(&ctx->ws->bo_cache.rings.lock);
++   for (unsigned ip = 0; ip <= AMDGPU_HW_IP_NUM; ++ip) {
++      for (unsigned ring = 0; ring < MAX_RINGS_PER_TYPE; ++ring) {
++         const unsigned slot = ctx->cache_slot[ip][ring];
++         if (slot && slot != 0xff) {
++            ctx->ws->bo_cache.rings.last[slot - 1] = NULL;
++            ctx->ws->bo_cache.rings.done[slot - 1] = NULL;
++         }
++      }
++   }
++   simple_mtx_unlock(&ctx->ws->bo_cache.rings.lock);
++
+    ctx->ws->base.buffer_destroy(&ctx->ws->base, ctx->fence_bo);
+    ac_drm_cs_ctx_free(ctx->ws->dev, ctx->ctx_handle);
+    FREE(ctx);
+diff -ru a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h	2026-12-13 16:39:36.663673037 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h	2026-12-13 16:39:36.665608866 +0100
+@@ -33,6 +33,11 @@
+ 
+    uint32_t queue_syncobj[AMDGPU_HW_IP_NUM + 1][MAX_RINGS_PER_TYPE];
+    bool queue_syncobj_wait[AMDGPU_HW_IP_NUM + 1][MAX_RINGS_PER_TYPE];
++
++   /* BO cache serial check: fence_bo mapped (user fences), and per ring its slot in
++    * ws->bo_cache.rings (+1; 0 not yet, 0xff untracked) */
++   uint64_t *fence_map;
++   uint8_t cache_slot[AMDGPU_HW_IP_NUM + 1][MAX_RINGS_PER_TYPE];
+ };
+ 
+ static inline struct radv_amdgpu_ctx *
+diff -ru a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c	2026-12-13 04:51:15.849866599 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c	2026-12-13 16:39:36.665898266 +0100
+@@ -9,11 +9,13 @@
+  */
+ #include "radv_amdgpu_winsys.h"
+ #include <assert.h>
++#include <inttypes.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "tools/radv_debug.h"
+ #include "util/hash_table.h"
++#include "util/u_debug.h"
+ #include "util/u_memory.h"
+ #include "ac_linux_drm.h"
+ #include "ac_surface.h"
+@@ -171,6 +173,8 @@
+          ws->base.buffer_destroy(&ws->base, ws->null_prt_bug.bo);
+    }
+ 
++   radv_amdgpu_bo_cache_finish(ws);
++
+    u_rwlock_destroy(&ws->global_bo_list.lock);
+    free(ws->global_bo_list.bos);
+ 
+@@ -270,6 +274,7 @@
+    ws->perftest = perftest_flags;
+    ws->debug_vm = BITSET_TEST(debug_flags, RADV_DEBUG_VM);
+    u_rwlock_init(&ws->global_bo_list.lock);
++   radv_amdgpu_bo_cache_init(ws);
+    list_inithead(&ws->log_bo_list);
+    u_rwlock_init(&ws->log_bo_list_lock);
+    ws->base.query_value = radv_amdgpu_winsys_query_value;
+diff -ru a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h	2026-12-13 04:51:15.842851399 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h	2026-12-13 16:39:36.666009417 +0100
+@@ -15,6 +15,7 @@
+ #include "util/list.h"
+ #include "util/rwlock.h"
+ #include "util/simple_mtx.h"
++#include <stdio.h>
+ #include "ac_gpu_info.h"
+ #include "ac_linux_drm.h"
+ #include "radv_radeon_winsys.h"
+@@ -37,6 +38,15 @@
+    uint32_t refcount;
+ };
+ 
++enum {
++   RADV_BO_CACHE_CLASS_CS = 1,
++   RADV_BO_CACHE_CLASS_UPLOAD = 2,
++   RADV_BO_CACHE_IDLE_WAIT = 0,   /* the kernel: GEM_WAIT_IDLE, timeout 0 (default) */
++   RADV_BO_CACHE_IDLE_SERIAL = 1, /* user fences against the sequence numbers at destroy, no ioctl */
++   RADV_BO_CACHE_IDLE_BOTH = 2,   /* the kernel decides, the serial check is compared to it */
++   RADV_BO_CACHE_RINGS = 8,
++};
++
+ struct radv_amdgpu_winsys {
+    struct radeon_winsys base;
+    ac_drm_device *dev;
+@@ -70,6 +80,44 @@
+    uint32_t vm_timeline_syncobj;
+    uint64_t vm_timeline_seq_num;
+ 
++   /* Command-buffer BOs (IBs, upload buffers) let go, kept mapped for reuse: newest first.
++    * RADV_BO_CACHE_MB (default 256, 0 = off) caps the bytes kept. */
++   struct {
++      simple_mtx_t lock;
++      struct list_head list;
++      uint64_t bytes;
++      uint64_t max_bytes;
++      uint64_t hits, misses, evicted;
++      /* still busy on the GPU when destroyed / when a reuse found it (skipped then) */
++      uint64_t destroyed_busy, skipped_busy;
++      /* RADV_BO_CACHE_CLASSES: which kinds are kept (RADV_BO_CACHE_CLASS_*) */
++      unsigned classes;
++      /* RADV_BO_CACHE_IDLE: how a kept BO is found idle (RADV_BO_CACHE_IDLE_*) */
++      unsigned idle_mode;
++      /* check (and count) busy at destroy; the serial mode skips it unless RADV_BO_CACHE_DESTROY_CHECK=1 */
++      bool destroy_check;
++      /* serial mode: said busy; "both": serial idle but the kernel busy (wrong) / serial busy but idle */
++      uint64_t serial_busy, serial_wrong, serial_strict;
++      /* destroyed-busy reports with a backtrace still to give */
++      unsigned diag_left;
++      /* RADV_BO_CACHE_LOG=<path>: <path>.<pid>, one line per event */
++      FILE *log;
++      simple_mtx_t log_lock;
++      uint64_t log_lines;
++      /* The rings submissions went to, for the serial idle check: the last submitted sequence number
++       * of each (ctx, ip, ring) and the user fence the kernel writes when that ring's jobs are done. */
++      struct {
++         simple_mtx_t lock;
++         /* an untracked ring (more than RADV_BO_CACHE_RINGS), a gang submit or an unmapped fence: from
++          * then on the serial mode checks with the kernel */
++         bool off;
++         unsigned count;
++         uint32_t gen[RADV_BO_CACHE_RINGS];
++         const uint64_t *last[RADV_BO_CACHE_RINGS];
++         const uint64_t *done[RADV_BO_CACHE_RINGS];
++      } rings;
++   } bo_cache;
++
+    struct {
+       /* A zero-allocated BO used to map the LOW address space of virtual allocations. */
+       struct radeon_winsys_bo *bo;

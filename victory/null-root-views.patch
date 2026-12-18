@@ -1,0 +1,218 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 26b845d..4b6e2f3 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -3128,7 +3128,7 @@ impl HostHeap {
+             BufferLocation: if gpu.is_multiple_of(256) { gpu } else { 0 },
+             SizeInBytes: if gpu.is_multiple_of(256) { constant_bytes(size).min(((width - offset) & !255) as u32) } else { 0 },
+         };
+-        let cbv = if cbv.SizeInBytes == 0 { D3D12_CONSTANT_BUFFER_VIEW_DESC::default() } else { cbv };
++        let cbv = if cbv.SizeInBytes == 0 { null_cbv() } else { cbv };
+         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
+         // zero location makes a null constant buffer view).
+         unsafe {
+@@ -4266,7 +4266,7 @@ fn constant_twinned(
+             SizeInBytes: constant_bytes(size).min((room & !255) as u32),
+         }
+     } else {
+-        D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
++        null_cbv()
+     };
+     let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
+@@ -4959,7 +4959,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+         }
+         View::Constant(..) => {
+-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
++            let desc = null_cbv();
+             // SAFETY: a slot of our heap; a zero location makes a null view.
+             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+         }
+@@ -6182,3 +6182,18 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+ pub(crate) fn list_views() -> bool {
+     crate::toggled!("VICTORY_LIST_VIEWS")
+ }
++
++/// What stands in for a null constant buffer view: a view of
++/// `crate::draw::null_root`'s zeros. On AMD vkd3d-proton reads constant
++/// buffers by raw address without a bound, and a null view is address 0:
++/// a shader that reads one faults on RADV and hangs the ring, where on
++/// Windows it reads 0. A null view as before when that buffer is off.
++fn null_cbv() -> D3D12_CONSTANT_BUFFER_VIEW_DESC {
++    match crate::draw::null_root() {
++        Some(gpu) => D3D12_CONSTANT_BUFFER_VIEW_DESC {
++            BufferLocation: gpu,
++            SizeInBytes: 1 << 16,
++        },
++        None => D3D12_CONSTANT_BUFFER_VIEW_DESC::default(),
++    }
++}
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 509c996..05e26db 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -838,6 +838,113 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+     list.fill_scratch(address as *const u8, len)
+ }
+ 
++/// A zeroed buffer that a root CBV or SRV points at when the title set none
++/// or its address finds no copy. Left unset, vkd3d-proton keeps the root
++/// descriptor at 0, and a shader that reads 0 plus an offset faults on RADV
++/// and hangs the ring until the kernel resets it (the "it reads 0" a null
++/// view gives on Windows). `VICTORY_NULL_ROOT_MB` (16; 0: left unset).
++pub(crate) fn null_root() -> Option<u64> {
++    static GPU: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *GPU.get_or_init(|| zeroed_buffer(false))
++}
++
++/// The same for root UAVs: a buffer of its own, as what is stored there
++/// must not show in the reads of [`null_root`].
++fn null_root_uav() -> Option<u64> {
++    static GPU: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *GPU.get_or_init(|| zeroed_buffer(true))
++}
++
++fn zeroed_buffer(writable: bool) -> Option<u64> {
++    {
++        let mb = std::env::var("VICTORY_NULL_ROOT_MB")
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok())
++            .unwrap_or(16);
++        if mb == 0 {
++            return None;
++        }
++        let host = crate::host::host()?;
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: mb << 20,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            Flags: if writable {
++                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
++            } else {
++                D3D12_RESOURCE_FLAG_NONE
++            },
++            ..Default::default()
++        };
++        let mut buffer: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation of a device-local buffer; without
++        // CREATE_NOT_ZEROED it starts as zeros.
++        let made = unsafe {
++            host.device.CreateCommittedResource(
++                &heap,
++                D3D12_HEAP_FLAG_NONE,
++                &desc,
++                D3D12_RESOURCE_STATE_COMMON,
++                None,
++                &mut buffer,
++            )
++        };
++        if let Err(e) = made {
++            tracing::warn!(error = %e, "no zeroed buffer for unset root views");
++            return None;
++        }
++        let buffer = buffer?;
++        // SAFETY: a live buffer.
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        tracing::info!(mb, writable, "unset root views point at a zeroed buffer (VICTORY_NULL_ROOT_MB)");
++        // It lives as long as the process.
++        std::mem::forget(buffer);
++        Some(gpu)
++    }
++}
++
++/// Binds [`null_root_uav`] as root UAV `param`.
++fn bind_null_root_uav(l: &crate::host::rec::Rec, compute: bool, param: u32) {
++    let Some(gpu) = null_root_uav() else {
++        return;
++    };
++    // SAFETY: an open list; the buffer lives as long as the process.
++    unsafe {
++        if compute {
++            l.SetComputeRootUnorderedAccessView(param, gpu);
++        } else {
++            l.SetGraphicsRootUnorderedAccessView(param, gpu);
++        }
++    }
++}
++
++/// Binds [`null_root`] as root view `param`.
++fn bind_null_root(l: &crate::host::rec::Rec, compute: bool, srv: bool, param: u32) {
++    let Some(gpu) = null_root() else {
++        return;
++    };
++    // SAFETY: an open list; the buffer lives as long as the process.
++    unsafe {
++        match (compute, srv) {
++            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
++            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
++            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
++            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
++        }
++    }
++}
++
+ macro_rules! once {
+     ($($arg:tt)*) => {{
+         static ONCE: std::sync::Once = std::sync::Once::new();
+@@ -1717,6 +1824,9 @@ impl State {
+                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                 }
+                             }
++                        } else {
++                            once!("a shader reads title memory by address without a directory: a zeroed buffer instead");
++                            bind_null_root(l, compute, true, param);
+                         }
+                         continue;
+                     }
+@@ -1733,7 +1843,10 @@ impl State {
+                                     l.SetGraphicsRootShaderResourceView(param, gpu);
+                                 }
+                             },
+-                            None => once!("a shader picks buffers from a view heap that is not set"),
++                            None => {
++                                once!("a shader picks buffers from a view heap that is not set");
++                                bind_null_root(l, compute, true, param);
++                            }
+                         }
+                         continue;
+                     }
+@@ -1745,6 +1858,9 @@ impl State {
+                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                             return false;
+                         }
++                        if !tabled {
++                            bind_null_root(l, compute, srv, param);
++                        }
+                         continue;
+                     };
+                     // The shader adds the bytes a raw view begins early by.
+@@ -1760,6 +1876,7 @@ impl State {
+                         continue;
+                     }
+                     let Some(mut gpu) = root_view(list, address, srv) else {
++                        bind_null_root(l, compute, srv, param);
+                         continue;
+                     };
+                     if biased {
+@@ -1795,6 +1912,9 @@ impl State {
+                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                             }
+                         }
++                    } else {
++                        once!("a shader notes empty pages without a list for them: a zeroed buffer instead");
++                        bind_null_root_uav(l, compute, param);
+                     }
+                     continue;
+                 }

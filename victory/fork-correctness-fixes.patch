@@ -1,0 +1,814 @@
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 45ee7b9..b600757 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1194,12 +1194,27 @@ fn constant_of(i: u32, generation: u32) -> View {
+ }
+ 
+ /// A placed view's shape and its address.
++///
++/// Words 1 and 13 of the resource description are its layout's padding,
++/// where the title leaves what its stack held (`crate::resource::texture_at`
++/// keeps them out of its key for the same reason): kept in the shape, every
++/// such leftover made a shape of its own, and the shapes, meant to be as many
++/// as the title has kinds of textures and buffers, grew without end: 570 to
++/// 3.7 million in 35 minutes, about 1.7 GB of our own allocations in blocks
++/// under 4 KiB and the big tables beside them, and with them the PC's memory
++/// (2026-11-28). Zeroed here (`VICTORY_PLACED_FILLER=1`: kept, as before).
+ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
++    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let mut resource = *resource;
++    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
++        resource[1] = 0;
++        resource[13] = 0;
++    }
+     let mut rest = [0u32; 14];
+     rest[..10].copy_from_slice(&desc[..10]);
+     rest[10..].copy_from_slice(&desc[12..]);
+     (
+-        (unordered, *resource, rest),
++        (unordered, resource, rest),
+         u64::from(desc[10]) | u64::from(desc[11]) << 32,
+     )
+ }
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index c88d413..2a163d0 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -2864,7 +2864,11 @@ impl HostHeap {
+                     return None;
+                 }
+                 let twin = twinned(&view);
+-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
++                let twin_slot = views.slot(at + 1);
++                LISTED_TWIN.with(|t| t.set(twin_slot.ptr));
++                let kept = make_twinned(&view, views.slot(at), Some(twin_slot));
++                LISTED_TWIN.with(|t| t.set(0));
++                let kept = kept?;
+                 let listed = Listed {
+                     kind: crate::draw::view_kind(&view),
+                     texture: is_texture_view(&view),
+@@ -3923,6 +3927,23 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32,
+     true
+ }
+ 
++thread_local! {
++    /// The twin slot [`HostHeap::make_listed`] is making a view in now, of this
++    /// thread's [`ListViews`] (0: none).
++    static LISTED_TWIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// Whether `twin` is a slot [`move_raw`] may change: one of this thread's in
++/// a heap the card does not see, copied whole into the heap it does see
++/// afterwards. That is this thread's staged slot ([`staged`]), or the twin
++/// slot of the view [`HostHeap::make_listed`] is making in this thread's
++/// [`ListViews`]. The culling and lighting dispatches' views are made there
++/// (the tree culling's batch lists among them): their twins off 16 bytes were
++/// null views, and its second dispatch read no batches (trees flickered).
++fn twin_is_ours(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
++    staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) || LISTED_TWIN.with(|t| t.get() == twin.ptr)
++}
++
+ /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
+ /// view (first dword, dwords, and the bytes past that dword it begins: a raw
+ /// view begins on 16 bytes); of a buffer of `width` bytes.
+@@ -4040,7 +4061,7 @@ fn buffer_srv(
+                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                 shadow.buffer.GetGPUVirtualAddress() + first * 4
+             };
+-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
++            if by > 0 && !(twin_is_ours(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 null_buffer_view(twin);
+             }
+@@ -4164,7 +4185,7 @@ fn buffer_uav(
+                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                 shadow.buffer.GetGPUVirtualAddress() + first * 4
+             };
+-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
++            if by > 0 && !(twin_is_ours(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 null_buffer_view(twin);
+             }
+@@ -5601,6 +5622,22 @@ mod tests {
+         }
+     }
+ 
++    /// A twin may be moved in this thread's staged slot, or in the twin slot of
++    /// the listed view being made now; not in another slot, nor that one after.
++    #[test]
++    fn only_this_threads_own_twin_slots_are_moved() {
++        let other = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 };
++        assert!(!twin_is_ours(other));
++        LISTED_TWIN.with(|t| t.set(other.ptr));
++        assert!(twin_is_ours(other));
++        assert!(!std::thread::spawn(move || twin_is_ours(other)).join().unwrap(), "another thread's");
++        LISTED_TWIN.with(|t| t.set(0));
++        assert!(!twin_is_ours(other));
++        if let Some(staged) = staged(false, 1) {
++            assert!(twin_is_ours(staged));
++        }
++    }
++
+     /// Views that begin where no host view can: raw ones off 16 bytes,
+     /// structured ones off their elements (and off 16 bytes, where they are
+     /// made raw), typed ones off theirs.
+diff --git a/crates/victory-gpu/src/fence.rs b/crates/victory-gpu/src/fence.rs
+index 10a9e93..1200897 100644
+--- a/crates/victory-gpu/src/fence.rs
++++ b/crates/victory-gpu/src/fence.rs
+@@ -82,6 +82,34 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
+ extern "system" fn release(this: This) -> u32 {
+     object::release_boxed::<Fence>(this)
+ }
++
++/// An owned COM reference to a [`Fence`], keeping it alive while a queue hold
++/// or late submission line still references it.
++#[cfg(windows)]
++pub(crate) struct FenceRef(This);
++
++// SAFETY: `Fence` uses an atomic value/refcount and a `Mutex` for waiters.
++#[cfg(windows)]
++unsafe impl Send for FenceRef {}
++
++#[cfg(windows)]
++impl FenceRef {
++    pub(crate) fn new(this: This) -> Self {
++        object::add_ref(this);
++        Self(this)
++    }
++
++    pub(crate) fn as_this(&self) -> This {
++        self.0
++    }
++}
++
++#[cfg(windows)]
++impl Drop for FenceRef {
++    fn drop(&mut self) {
++        release(self.0);
++    }
++}
+ pub(crate) extern "system" fn completed(this: This) -> u64 {
+     fence(this).value.load(Ordering::Acquire)
+ }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 026494e..9a3897d 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -2991,8 +2991,8 @@ enum Late {
+     Run(Flight),
+     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
+     Write(usize, crate::queue::Written, usize),
+-    /// A fence (its address) signalled behind the flights before it.
+-    Signal(usize, u64),
++    /// A fence signalled behind the flights before it (retaining a COM ref).
++    Signal(crate::fence::FenceRef, u64),
+ }
+ 
+ struct Line {
+@@ -3504,15 +3504,18 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
+ }
+ 
+ /// A fence signal on a queue ([`late`]): goes behind the flights in the
+-/// air, if there are any, and is set when they are settled. Whether it
+-/// did; if not the caller sets the fence now.
+-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
++/// air, if there are any, and is set when they are settled. Returns `Ok(())`
++/// if queued, or `Err(fence)` if the caller should set the fence now.
++pub(crate) fn late_signal(
++    fence: crate::fence::FenceRef,
++    value: u64,
++) -> Result<(), crate::fence::FenceRef> {
+     if !late() {
+-        return false;
++        return Err(fence);
+     }
+     let mut line = line();
+     if line.line.is_empty() && !line.settling {
+-        return false;
++        return Err(fence);
+     }
+     line.line.push(Late::Signal(fence, value));
+     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
+@@ -3521,7 +3524,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+     // the helper thread for it.
+     LINE_MOVED.notify_one();
+     RELAY_MOVED.notify_one();
+-    true
++    Ok(())
+ }
+ 
+ /// A queue stands at `wait`, which memory does not meet now ([`late`]):
+@@ -5605,7 +5608,7 @@ impl Host {
+                     crate::land::spent(crate::land::stat::TOLD, telling)
+                 }
+                 Late::Signal(fence, value) => {
+-                    crate::fence::set(fence as crate::object::This, value);
++                    crate::fence::set(fence.as_this(), value);
+                     crate::land::spent(crate::land::stat::TOLD, telling)
+                 }
+             };
+@@ -6076,7 +6079,7 @@ impl Host {
+                         landed.push((flight.lists, flight.order));
+                     }
+                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
+-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
++                    Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
+                 }
+             }
+             if last > 0 {
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 7ce3b3f..b9b3bd9 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -877,8 +877,6 @@ impl Panel {
+         let _ours = crate::replay::record::unrecorded();
+         let scale = scale(height);
+         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
+-            std::mem::forget(self.buffers.take());
+             self.buffers = Buffers::new(host, format, scale);
+             self.failed = self.buffers.is_none();
+             self.changed = true;
+@@ -888,6 +886,12 @@ impl Panel {
+             buffers.write(snap);
+         }
+         let (w, h) = size(scale);
++        // The list holds what it reads until it has run: a change of the
++        // picture's size replaces these buffers while it may be in flight.
++        list.keep(&buffers.card);
++        if buffers.fresh {
++            list.keep(&buffers.uploads[buffers.turn].0);
++        }
+         let list = &list.list;
+         // SAFETY: an open list and live resources; the box lies within both.
+         unsafe {
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 817d66f..a1f7e9e 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -624,18 +624,16 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+ }
+ 
+ /// Makes `texture` give `piece` back when the last reference to it goes.
+-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
++/// If that cannot be attached, our reference to the cleanup object, dropped
++/// here, gives the piece back at once: the caller must not use the texture.
++fn give_back_with(texture: &ID3D12Resource, piece: Piece) -> windows::core::Result<()> {
+     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+     // SAFETY: a COM object of ours with one reference, which this takes and
+     // drops at the end; the texture takes its own.
+     unsafe {
+         let object = IUnknown::from_raw(made.cast());
+-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+-            // Never given back: the piece stays taken, nothing is reused
+-            // under a texture that may be alive.
+-            std::mem::forget(object);
+-        }
++        texture.SetPrivateDataInterface(&KEY, &object)
+     }
+ }
+ 
+@@ -696,7 +694,10 @@ pub(crate) unsafe fn texture(
+     match (result, made) {
+         (Ok(()), Some(made)) => {
+             HELD.fetch_add(piece.len, Ordering::Relaxed);
+-            give_back_with(&made, piece);
++            if let Err(e) = give_back_with(&made, piece) {
++                tracing::warn!(error = %e, bytes = piece.len, "a texture in a block could not be given its cleanup: made without the block");
++                return None;
++            }
+             made_now(&made);
+             #[cfg(feature = "diagnostics")]
+             {
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index f6d6431..a5487e9 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -47,15 +47,15 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+ /// One thing a waiting queue holds back.
+ #[cfg(windows)]
+ enum Held {
+-    /// The queue waits for the fence (its address) to reach the value.
+-    Wait(usize, u64),
++    /// The queue waits for the fence to reach the value.
++    Wait(crate::fence::FenceRef, u64),
+     /// A list of the next submission waits for a memory value.
+     Value(crate::list::ValueWait),
+     /// A submission: the lists' host sides, taken from the title's lists
+     /// (which it may reset meanwhile), and the order they run in.
+     Run(Vec<crate::list::Detached>, Vec<usize>),
+     /// A signal of the queue's, due after what it holds before it.
+-    Signal(usize, u64),
++    Signal(crate::fence::FenceRef, u64),
+ }
+ 
+ /// The queues that hold something (their addresses).
+@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
+             .filter_map(|&l| crate::list::host_list(l))
+             .collect();
+         host.execute(&now);
++        // They have run: their descriptor tables' slots are free again, as
++        // in [`submit_cut`] (which does this after the same call, for the
++        // same reason: the lists are not detached here, so nothing else
++        // gives their fresh tables' dynamic slots back before the title
++        // resets them, and the ring runs out).
++        crate::list::tables_done(&lists[..cut]);
+     }
+     if cut < lists.len() {
+         static SEEN: AtomicU64 = AtomicU64::new(0);
+@@ -332,8 +338,8 @@ pub(crate) fn release_held(all: bool) {
+             loop {
+                 match held.first() {
+                     None => break,
+-                    Some(&Held::Wait(fence, value))
+-                        if !all && crate::fence::completed(fence as This) < value =>
++                    Some(Held::Wait(fence, value))
++                        if !all && crate::fence::completed(fence.as_this()) < *value =>
+                     {
+                         break;
+                     }
+@@ -415,8 +421,8 @@ pub(crate) fn release_held(all: bool) {
+                     // Behind what was sent to the card and not waited
+                     // for, if anything was.
+                     Held::Signal(fence, value) => {
+-                        if !crate::host::late_signal(fence, value) {
+-                            crate::fence::set(fence as This, value);
++                        if let Err(fence) = crate::host::late_signal(fence, value) {
++                            crate::fence::set(fence.as_this(), value);
+                         }
+                     }
+                 }
+@@ -737,13 +743,15 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+     }
+     // A queue that waits signals after what it holds.
+     #[cfg(windows)]
+-    if hold(this, || Held::Signal(fence as usize, value)) {
++    if hold(this, || Held::Signal(crate::fence::FenceRef::new(fence), value)) {
+         return S_OK;
+     }
+     // Behind the submissions sent to the card and not waited for: the
+     // fence is set when they are settled.
+     #[cfg(windows)]
+-    if crate::host::late_signal(fence as usize, value) {
++    if crate::host::late()
++        && crate::host::late_signal(crate::fence::FenceRef::new(fence), value).is_ok()
++    {
+         return S_OK;
+     }
+     let _ = this;
+@@ -781,7 +789,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+             let mut held = lock(&queue(this).held);
+             let behind = !held.is_empty() || now < value;
+             if behind && waits() {
+-                held.push(Held::Wait(fence as usize, value));
++                held.push(Held::Wait(crate::fence::FenceRef::new(fence), value));
+             }
+             behind
+         };
+@@ -1317,6 +1325,46 @@ mod tests {
+         }
+     }
+ 
++    /// The lists a split submission runs at once give the dynamic
++    /// descriptor slots they hold back when they have run, not only when
++    /// the title resets them.
++    #[cfg(windows)]
++    #[test]
++    fn split_submission_returns_the_immediate_lists_descriptor_slots() {
++        if crate::host::host().is_none() {
++            return; // no host GPU
++        }
++        let null = std::ptr::null();
++        let iid = &PAGEABLE_IIDS[2];
++        let desc = QueueDesc {
++            kind: 0,
++            priority: 0,
++            flags: 0,
++            nodes: 0,
++        };
++        let (mut q, mut allocator, mut list) = (null, null, null);
++        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
++        assert_eq!(crate::list::create_allocator(null, 0, iid, &mut allocator), S_OK);
++        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, iid, &mut list), S_OK);
++        crate::descriptor::with_test_view_heap(|title_heap| {
++            let host_heap = title_heap.host().expect("a host view heap");
++            let free = host_heap.dynamic_free();
++            let mut took = false;
++            crate::list::with_state(list, |_, state| {
++                took = state.reserve_dynamic(title_heap, host_heap, 1).is_some();
++            });
++            assert!(took, "a dynamic slot");
++            assert_eq!(host_heap.dynamic_free(), free - 1);
++            // Closed, then submitted with no wait in it: it runs at once.
++            assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
++            submit_split(q, &[list]);
++            assert_eq!(host_heap.dynamic_free(), free);
++        });
++        for object in [list, allocator, q] {
++            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
++        }
++    }
++
+     #[test]
+     fn queue_signals_complete_at_once() {
+         let null = std::ptr::null();
+diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
+index 207584a..0b7df01 100644
+--- a/crates/victory-gpu/src/queue/behind.rs
++++ b/crates/victory-gpu/src/queue/behind.rs
+@@ -652,16 +652,10 @@ impl Work for Job {
+                 // (A part that had no list is one all the same.)
+                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                 for (fence, value) in signals {
+-                    if !crate::host::late_signal(fence, value) {
+-                        crate::fence::set(fence as This, value);
+-                    }
+-                }
+-            }
+-            Job::Signal(fence, value) => {
+-                if !crate::host::late_signal(fence, value) {
+-                    crate::fence::set(fence as This, value);
++                    late_or_now(fence, value);
+                 }
+             }
++            Job::Signal(fence, value) => late_or_now(fence, value),
+             Job::Present(texture, overlay, shown) => {
+                 if let Some((texture, state)) = texture {
+                     // (Where its lists were not translated when the title
+@@ -894,11 +888,17 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+ /// nothing, behind the flights in the air, or now.
+ pub(super) fn signal(this: This, fence: This, value: u64) {
+     let fence = fence as usize;
+-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
+-        if !crate::host::late_signal(fence, value) {
+-            crate::fence::set(fence as This, value);
+-        }
+-    });
++    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || late_or_now(fence, value));
++}
++
++/// A signal behind the flights in the air (the line holds a COM reference
++/// on the fence until it is set, `crate::fence::FenceRef`), or now if none
++/// fly. (The line's own jobs still hold the fence's address: a fence the
++/// title releases while its signal waits here is not kept alive.)
++fn late_or_now(fence: usize, value: u64) {
++    if let Err(fence) = crate::host::late_signal(crate::fence::FenceRef::new(fence as This), value) {
++        crate::fence::set(fence.as_this(), value);
++    }
+ }
+ 
+ /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index d306875..3eff990 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3151,7 +3151,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+     // the log: `placed_filler_twins`).
+     if raw != key {
+         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+-        if seen.insert((address, raw)) {
++        // A count for the log only: past this many the set stops growing (it
++        // held every leftover ever seen, for the whole run).
++        if seen.len() < 65_536 && seen.insert((address, raw)) {
+             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
+                 let mut blank = *r;
+                 blank[1] = 0;
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+index 020dd12..a2bec3b 100644
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -92,9 +92,14 @@ extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
+ }
+ 
+ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
++    release_with(this, || {})
++}
++
++fn release_with<T>(this: *mut Instance<T>, on_last: impl FnOnce()) -> u32 {
+     // SAFETY: as above.
+     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+     if left == 0 {
++        on_last();
+         // SAFETY: the last reference; created by `Instance::create`.
+         drop(unsafe { Box::from_raw(this) });
+     }
+@@ -122,7 +127,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
+     const GENERIC_READ: u32 = 0x8000_0000;
+     const FILE_SHARE_READ: u32 = 1;
+     const OPEN_EXISTING: u32 = 3;
+-    if path.is_null() {
++    if path.is_null() || out.is_null() {
+         return E_INVALIDARG;
+     }
+     // Goes through `files`, so paths on our virtual drives work too.
+@@ -145,16 +150,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
+         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+         return from_win32(&error);
+     }
+-    let kept = name.clone();
+     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+     // SAFETY: a handle we just opened and nobody else owns.
+     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+     let files = Files::new(file, Io::chosen());
+     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+     if stream_log::on() {
+-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
++        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
++    }
++    // Only the walls trace asks for the names, and only of live files.
++    if walls_trace() != 0 {
++        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(file as usize, name);
+     }
+-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+     put(out, file)
+ }
+ 
+@@ -456,10 +463,19 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
+     })
+ }
+ 
++extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
++    release_with(this, || {
++        if walls_trace() != 0 {
++            // The name goes before the object's address can be used again.
++            WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
++        }
++    })
++}
++
+ static FILE_VTABLE: Methods<8> = Methods([
+     missing::<0> as *const (),
+     add_ref_instance::<File> as *const (),
+-    release::<File> as *const (),
++    release_file as *const (),
+     missing::<3> as *const (),
+     missing::<4> as *const (),
+     missing::<5> as *const (),
+@@ -659,9 +675,9 @@ fn walls_trace() -> u8 {
+     })
+ }
+ 
+-/// The files opened, by the address of our file object, with their paths
+-/// (for the walls trace: a request names its file by that address).
+-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
++/// The live files, by the address of our file object, with their paths,
++/// while the walls trace is on (a request names its file by that address).
++static WALLS_FILES: std::sync::LazyLock<Mutex<HashMap<usize, String>>> = std::sync::LazyLock::new(Default::default);
+ 
+ /// The walls trace's line for a request that is done.
+ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
+@@ -674,7 +690,7 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
+     } else {
+         let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+         let source = request.source as usize;
+-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
++        files.get(&source).cloned().unwrap_or_else(|| "?".to_string())
+     };
+     let hr = match result {
+         Ok(()) => 0,
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index eb14eef..07a56c8 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -4158,6 +4158,20 @@ impl<'a> Lower<'a> {
+         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
+     }
+ 
++    /// Flushes 32-bit float denormals to zero, preserving the sign bit.
++    fn ftz_f32(&mut self, x: V) -> V {
++        let c = self.cur;
++        let bits = self.as_int(x);
++        let mag_mask = self.s.m.i32(0x7FFF_FFFF);
++        let sign_mask = self.s.m.i32(0x8000_0000);
++        let min_norm = self.s.m.i32(0x0080_0000);
++        let mag = self.s.m.bin(c, Bin::And, bits, mag_mask);
++        let is_sub = self.s.m.cmp(c, pred::IULT, mag, min_norm);
++        let zero = self.s.m.bin(c, Bin::And, bits, sign_mask);
++        let flushed = self.s.m.select(c, is_sub, zero, bits);
++        self.as_float(flushed)
++    }
++
+     /// The SDWA operand selection of source `k`: a byte or word of the
+     /// dword, zero- or sign-extended (none: the whole dword).
+     fn sdwa_src(inst: &Inst, k: usize) -> Option<(u8, bool)> {
+@@ -6516,7 +6530,9 @@ impl<'a> Lower<'a> {
+                     _ => pred::SGT,
+                 };
+                 let t = self.s.m.cmp(c, p, a, b);
+-                (self.s.m.select(c, t, a, b), None)
++                // SCC: whether S0 was chosen, not whether the result is non-zero
++                // (T-0045; min(0, 5) sets it, max(0, 5) clears it).
++                (self.s.m.select(c, t, a, b), Some(t))
+             }
+             "s_abs_i32" => {
+                 let a = src32(self, 0)?;
+@@ -8642,8 +8658,10 @@ impl<'a> Lower<'a> {
+             "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
+                 // Cube-map face coordinates (AMD's ISA): the major axis is z
+                 // when |z| >= |x| and |z| >= |y|, else y when |y| >= |x|,
+-                // else x.
++                // else x. Flush denormal inputs to signed zero first so host
++                // software adapters agree with the console's FTZ mode.
+                 let (x, y, z) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
++                let (x, y, z) = (self.ftz_f32(x), self.ftz_f32(y), self.ftz_f32(z));
+                 let (ax, ay, az) = (self.unary(6, x), self.unary(6, y), self.unary(6, z));
+                 let zx = self.s.m.cmp(c, pred::OGE, az, ax);
+                 let zy = self.s.m.cmp(c, pred::OGE, az, ay);
+@@ -8980,16 +8998,19 @@ impl<'a> Lower<'a> {
+                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
+                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
+                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
+-                let make_inf = {
+-                    let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
+-                    self.s.m.bin(c, Bin::Or, t, q_nan)
+-                };
++                let make_inf = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
+                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
+                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
+                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
+                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
+                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
+-                let r = self.s.m.select(c, make_zero, sign, signed_q);
++                // Priority (highest to lowest): n_nan, d_nan, invalid (0/0 or
++                // Inf/Inf), make_inf (n_inf or d_zero), make_zero (d_inf or
++                // n_zero), q_nan (overflowed quotient -> signed Inf), signed_q.
++                // `q_nan` must stay below `make_zero` because `v_div_scale_f32`
++                // and `v_fma_f32(-Inf, 0, 1)` produce qNaN on `0 / x` and `x / Inf`.
++                let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
++                let r = self.s.m.select(c, make_zero, sign, r);
+                 let r = self.s.m.select(c, make_inf, signed_inf, r);
+                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
+                 let r = self.s.m.select(c, d_nan, d_qnan, r);
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 8bacf2d..ebc78cb 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -2561,7 +2561,7 @@ mod tests {
+             ],
+             io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                 rsrc2: 5 << 1,
+-                threads: [7, 1, 1],
++                threads: [15, 1, 1],
+             }),
+             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+         };
+@@ -2626,29 +2626,37 @@ mod tests {
+                     },
+                 )
+                 .unwrap();
+-            let got: Vec<f32> = out[0][..7].iter().copied().map(f32::from_bits).collect();
+-            assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "got {:?}", got);
+-            assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits());
++            let got: Vec<f32> = out[0][..15].iter().copied().map(f32::from_bits).collect();
++            assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "warp={warp} got {:?}", got);
++            assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits(), "warp={warp}");
+             assert!(
+                 (got[2] - 1e-35).abs() <= 1e-40,
+-                "lane 2 got {:?} ({:#x})",
++                "warp={warp} lane 2 got {:?} ({:#x})",
+                 got[2],
+                 out[0][2]
+             );
+             assert!(
+                 (got[3] - 10.0).abs() < 1e-5,
+-                "lane 3 got {:?} ({:#x})",
++                "warp={warp} lane 3 got {:?} ({:#x})",
+                 got[3],
+                 out[0][3]
+             );
+-            assert_eq!(out[0][4], 0xFFC0_0000);
+-            assert_eq!(out[0][5], (-1.0f32 / 0.0).to_bits());
++            assert_eq!(out[0][4], 0xFFC0_0000, "warp={warp} 0/0");
++            assert_eq!(out[0][5], (-1.0f32 / 0.0).to_bits(), "warp={warp} -1/0");
+             assert!(
+                 (got[6] - (-1.0)).abs() < 1e-6,
+-                "lane 6 got {:?} ({:#x})",
++                "warp={warp} lane 6 got {:?} ({:#x})",
+                 got[6],
+                 out[0][6]
+             );
++            assert_eq!(out[0][7], 0.0f32.to_bits(), "warp={warp} +0/1");
++            assert_eq!(out[0][8], (-0.0f32).to_bits(), "warp={warp} -0/1");
++            assert_eq!(out[0][9], (-0.0f32).to_bits(), "warp={warp} +0/-2");
++            assert_eq!(out[0][10], 0.0f32.to_bits(), "warp={warp} 1/+Inf");
++            assert_eq!(out[0][11], (-0.0f32).to_bits(), "warp={warp} -1/+Inf");
++            assert_eq!(out[0][12], 0xFFC0_0000, "warp={warp} +Inf/+Inf");
++            assert_eq!(out[0][13], f32::INFINITY.to_bits(), "warp={warp} 1e38/1e-38");
++            assert_eq!(out[0][14], f32::NEG_INFINITY.to_bits(), "warp={warp} -1e38/1e-38");
+         }
+     }
+ }
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index e59c1c7..7963db2 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -312,6 +312,31 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
+     });
+ }
+ 
++/// `s_min_*` / `s_max_*` set SCC when S0 is the one chosen (S0 < S1 for
++/// min, S0 > S1 for max), not when the result is non-zero: min(0, 5) is 0
++/// with SCC 1, max(0, 5) is 5 with SCC 0. (XboxCompatibility T-0045,
++/// original test; the report is AvatarManz #404.)
++#[test]
++fn scalar_min_max_set_scc_when_the_first_source_is_chosen() {
++    let cases = [[0, 5, 0, 0], [5, 0, 0, 0], [7, 7, 0, 0], [u32::MAX, 1, 0, 0], [1, u32::MAX, 0, 0], [0x8000_0000, 0, 0, 0]];
++    let ops: [(u8, &str, fn(u32, u32) -> bool); 4] = [
++        (0x06, "s_min_i32", |a, b| (a as i32) < (b as i32)),
++        (0x07, "s_min_u32", |a, b| a < b),
++        (0x08, "s_max_i32", |a, b| (a as i32) > (b as i32)),
++        (0x09, "s_max_u32", |a, b| a > b),
++    ];
++    for (opcode, name, chosen) in ops {
++        let shader = build_valu_cs(&[
++            sop2(opcode, 2, 0, 1),     // s_min/max s2, s0, s1
++            sop2(0x0a, 3, 129, 128),   // s_cselect_b32 s3, 1, 0
++            vop1(1, 0, sgpr(3)),       // v_mov_b32 v0, s3
++        ]);
++        run_cases(&shader, &cases, |backend, _, inputs, got| {
++            assert_eq!(got, u32::from(chosen(inputs[0], inputs[1])), "{backend}: {name} {:#x}, {:#x}", inputs[0], inputs[1]);
++        });
++    }
++}
++
+ fn is_f16_nan(bits: u16) -> bool {
+     (bits & 0x7FFF) > 0x7C00
+ }
+@@ -2244,3 +2269,61 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
+         }
+     }
+ }
++
++#[test]
++fn cube_denormal_coordinates_flush_to_zero() {
++    let pos_den = 0x0000_0001u32;
++    let neg_den = 0x8000_0001u32;
++    let one = 1.0f32.to_bits();
++    let neg_two = (-2.0f32).to_bits();
++    let pos_z_face = 4.0f32.to_bits();
++
++    let id_shader = build_valu_cs(&vop3(0x144, 0, vgpr(1), vgpr(2), vgpr(3)));
++    run_cases(
++        &id_shader,
++        &[
++            [neg_den, 0, 0, 0],
++            [0, neg_den, 0, 0],
++            [0, 0, neg_den, 0],
++            [one, neg_den, 0, 0],
++            [neg_two, pos_den, 0, 0],
++        ],
++        |backend, i, _, got| {
++            let want = match i {
++                0..=2 => pos_z_face,
++                3 => 0.0f32.to_bits(),
++                _ => 1.0f32.to_bits(),
++            };
++            assert_eq!(got, want, "{backend}: v_cubeid_f32 case {i} got {got:#010x}");
++        },
++    );
++
++    let sc_shader = build_valu_cs(&vop3(0x145, 0, vgpr(1), vgpr(2), vgpr(3)));
++    run_cases(
++        &sc_shader,
++        &[[neg_den, 0, 0, 0], [one, 0, neg_den, 0]],
++        |backend, i, _, got| {
++            let want = if i == 0 { 0x8000_0000 } else { 0 };
++            assert_eq!(got, want, "{backend}: v_cubesc_f32 case {i} got {got:#010x}");
++        },
++    );
++
++    let tc_shader = build_valu_cs(&vop3(0x146, 0, vgpr(1), vgpr(2), vgpr(3)));
++    run_cases(
++        &tc_shader,
++        &[[one, pos_den, 0, 0]],
++        |backend, _, _, got| {
++            assert_eq!(got, 0x8000_0000, "{backend}: v_cubetc_f32 got {got:#010x}");
++        },
++    );
++
++    let ma_shader = build_valu_cs(&vop3(0x147, 0, vgpr(1), vgpr(2), vgpr(3)));
++    run_cases(
++        &ma_shader,
++        &[[neg_den, 0, 0, 0], [pos_den, 0, neg_den, 0]],
++        |backend, i, _, got| {
++            let want = if i == 0 { 0 } else { 0x8000_0000 };
++            assert_eq!(got, want, "{backend}: v_cubema_f32 case {i} got {got:#010x}");
++        },
++    );
++}
+diff --git a/crates/victory-shader/src/lib.rs b/crates/victory-shader/src/lib.rs
+index 51deaf3..8a10c82 100644
+--- a/crates/victory-shader/src/lib.rs
++++ b/crates/victory-shader/src/lib.rs
+@@ -26,7 +26,7 @@ pub mod structure;
+ /// translated before is kept across the rebuild. `victory shaders`
+ /// translates again what an earlier build of the translator cached and says
+ /// how many came out different: if any did, the bump was due.
+-pub const TRANSLATOR_VERSION: u32 = 2;
++pub const TRANSLATOR_VERSION: u32 = 3;
+ 
+ pub use dxbc::{Container, FourCC, Part};
+ pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

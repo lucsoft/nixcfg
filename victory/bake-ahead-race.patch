@@ -1,0 +1,142 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index e7f290af..3f1e5025 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2251,6 +2251,13 @@ impl State {
+             BAKED_MS.store(0, Ordering::Relaxed);
+         }
+         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
++        if bake && left == 0 {
++            static SAID: AtomicU64 = AtomicU64::new(0);
++            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++            if n <= 16 || n.is_power_of_two() {
++                tracing::warn!(frame, times = n, "BAKE LEAD: a draw of the title's decoration bake found the frame's bake budget spent: no textures uploaded first");
++            }
++        }
+         let budget = if bake && left > 0 {
+             // What a bake may read must be there now: up to 2 GiB.
+             (left, 2 << 30)
+@@ -2546,9 +2553,14 @@ impl State {
+         let began = std::time::Instant::now();
+         BAKE_SERVED.store(0, Ordering::Relaxed);
+         let mut served = true;
++        // For a bake (diagnostics): why textures were left out.
++        let due_count = due.len();
++        let mut bake_refused = 0u32;
++        let mut bake_cut = "";
+         for (index, write) in due {
+             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                 served = false;
++                bake_cut = if began.elapsed() > span { "time" } else { "bytes" };
+                 break;
+             }
+             // A placed texture whose memory is not mapped (not streamed in
+@@ -2669,6 +2681,7 @@ impl State {
+                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                 if !has_its_texture {
+                     refused += 1;
++                    bake_refused += u32::from(baking);
+                     if full_card_pass() {
+                         // Held back for the frames of about four seconds
+                         // (`most`), or until the card has room; the pass
+@@ -2695,6 +2708,7 @@ impl State {
+             // commit is short; after the unmapped slots above were let go.)
+             if !crate::residency::admit_texture_pass(required) {
+                 served = false;
++                bake_cut = "commit";
+                 break;
+             }
+             // A slot that shows the texture by an earlier view of it (one
+@@ -2802,6 +2816,7 @@ impl State {
+                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
+             {
+                 served = false;
++                bake_cut = "staging";
+                 break;
+             }
+             if let Some((since, waited, away)) = host.texture_slot_since(index) {
+@@ -2895,6 +2910,21 @@ impl State {
+         if baking && served {
+             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+         }
++        if baking && (!bake_cut.is_empty() || bake_refused > 0) {
++            static SAID: AtomicU64 = AtomicU64::new(0);
++            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++            if n <= 32 || n.is_power_of_two() {
++                tracing::warn!(
++                    frame,
++                    times = n,
++                    due = due_count,
++                    cut = bake_cut,
++                    refused_no_room = bake_refused,
++                    took_ms = began.elapsed().as_millis() as u64,
++                    "BAKE LEAD: the pass before a decoration bake left textures out"
++                );
++            }
++        }
+     }
+ 
+     /// For the frame listing, after a dropped dispatch's line: its group
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 1a648cb7..486acdd9 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -550,6 +550,23 @@ pub(crate) fn host_written(resource: This) {
+         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+         set.get_or_insert_with(Default::default).insert(resource as usize)
+     };
++    // An upload ahead of the lists (`VICTORY_UPLOAD_AHEAD`) of its title
++    // memory, taken when a draw picked it by index before this copy was
++    // recorded, runs on a copy queue of its own with nothing ordering it
++    // against the lists: landing after the copy, it put the title memory
++    // (nothing, for a decoration bake's result) over what the copy wrote,
++    // and a character's body went bare at random. It runs first now, and
++    // none is taken after it.
++    if new
++        && let Some(copy) = crate::resource::made_copy(resource)
++        && ahead::listed(&copy)
++    {
++        static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let n = WAITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++        if n <= 8 || n.is_power_of_two() {
++            tracing::info!(times = n, ?resource, "a texture the host copies into waited for its upload ahead of the lists");
++        }
++    }
+     // Diagnostics (run 177): where its title memory is, for placed views
+     // the title reads that memory through ([`placed_in_host_written`]).
+     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+@@ -749,7 +766,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+     let Some(copy) = crate::resource::host_copy(resource) else {
+         return;
+     };
+-    ahead::listed(&copy);
++    let _ = ahead::listed(&copy);
+     let Some(staging) = staging(resource, &copy, first) else {
+         return;
+     };
+diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/texture/ahead.rs
+index df8a7e64..23b3509f 100644
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -147,10 +147,10 @@ pub(crate) fn send(job: &Arc<Job>) {
+ }
+ 
+ /// A list is about to record an upload into `copy`: one on its way here runs
+-/// first, and no other is taken after it.
+-pub(crate) fn listed(copy: &HostTexture) {
++/// first, and no other is taken after it. Whether one was on its way.
++pub(crate) fn listed(copy: &HostTexture) -> bool {
+     if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+-        return;
++        return false;
+     }
+     STATS[5].fetch_add(1, Relaxed);
+     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+@@ -158,6 +158,7 @@ pub(crate) fn listed(copy: &HostTexture) {
+     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+     }
++    true
+ }
+ 
+ /// The copy queue and its threads, made on first use.

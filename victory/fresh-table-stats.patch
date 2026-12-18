@@ -1,0 +1,368 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index e7f290a..9304ab6 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -443,10 +443,15 @@ pub(crate) struct State {
+     recording: u64,
+     /// The host resources its dynamic slots view, held as long as they are.
+     held: crate::descriptor::host::Held,
++    /// What [`State::tables`] did in this list, for [`fresh_line`].
++    #[cfg(feature = "diagnostics")]
++    fresh: [u64; FRESH_N],
+ }
+ 
+ impl Drop for State {
+     fn drop(&mut self) {
++        #[cfg(feature = "diagnostics")]
++        self.flush_fresh();
+         // As tables_done: the slots hold what they view, then the list lets go.
+         for &(heap, first, n) in &self.dynamic {
+             crate::descriptor::keep_listed(heap, first, n, &self.held);
+@@ -467,6 +472,8 @@ impl State {
+     /// shortcut: a list the title runs a second time without a reset then
+     /// reads slots others may have taken (logged once).
+     pub(crate) fn tables_done(&mut self) {
++        #[cfg(feature = "diagnostics")]
++        self.flush_fresh();
+         // The slots hold what they view, then the list lets go (through the
+         // bury lag), then the slots are given back: in that order, as
+         // checked in ~/victory-nix/model/lifetime.qnt (keepLate).
+@@ -3569,7 +3576,11 @@ impl State {
+         plan: &TablePlan,
+         compute: bool,
+     ) -> Few<(u8, u32), 16> {
++        #[cfg(feature = "diagnostics")]
++        let all_from = tsc();
+         let mut fresh = [0u64; 4];
++        #[cfg(feature = "diagnostics")]
++        let snap_from = tsc();
+         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+         for group in &plan.groups {
+             let slot = group.slot;
+@@ -3585,12 +3596,22 @@ impl State {
+                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+             }
+         }
++        #[cfg(feature = "diagnostics")]
++        let direct_from = {
++            let now = tsc();
++            self.fresh[T_SNAPSHOT] += now.wrapping_sub(snap_from);
++            now
++        };
+         for &(g, e) in &plan.direct {
+             let group = &plan.groups[g];
+             if !selected_slot(&fresh, group.slot) {
+                 self.table_entry(list, &group.entries[e], compute);
+             }
+         }
++        #[cfg(feature = "diagnostics")]
++        {
++            self.fresh[T_DIRECT] += tsc().wrapping_sub(direct_from);
++        }
+         let mut made = Few::default();
+         for group in &plan.groups {
+             let slot = group.slot;
+@@ -3634,6 +3655,8 @@ impl State {
+                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                 continue;
+             }
++            #[cfg(feature = "diagnostics")]
++            let hash_from = tsc();
+             // The table and what its entries hold (record words).
+             let key = {
+                 let mut h = RecordHash::default();
+@@ -3644,9 +3667,18 @@ impl State {
+                 }
+                 (table, n, h.0)
+             };
++            #[cfg(feature = "diagnostics")]
++            {
++                self.fresh[FRESH_HASH] += tsc().wrapping_sub(hash_from);
++            }
+             // Who reads of it, and as what, as far as [`readable`] goes by it.
+             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+             if let Some(known) = self.fresh_tables.get_mut(&key) {
++                #[cfg(feature = "diagnostics")]
++                let again_from = {
++                    self.fresh[FRESH_AGAIN] += 1;
++                    tsc()
++                };
+                 let first = known.first;
+                 // This reader had it brought up to date, and nothing in the
+                 // list changed since: nothing to do again.
+@@ -3659,6 +3691,10 @@ impl State {
+                         TESTED_DEPTH.set((reader.3, true));
+                     }
+                     made.push((slot, first * 32));
++                    #[cfg(feature = "diagnostics")]
++                    {
++                        self.fresh[T_AGAIN] += tsc().wrapping_sub(again_from);
++                    }
+                     continue;
+                 }
+                 let depth_before = TESTED_DEPTH.get();
+@@ -3695,6 +3731,10 @@ impl State {
+                     }
+                 }
+                 made.push((slot, first * 32));
++                #[cfg(feature = "diagnostics")]
++                {
++                    self.fresh[T_AGAIN] += tsc().wrapping_sub(again_from);
++                }
+                 continue;
+             }
+             let Some(first) = host.dynamic(n) else {
+@@ -3704,6 +3744,21 @@ impl State {
+                 continue;
+             };
+             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
++            #[cfg(feature = "diagnostics")]
++            let make_from = {
++                self.fresh[FRESH_MADE] += 1;
++                self.fresh[FRESH_SLOTS] += u64::from(n);
++                if group.has_cbv {
++                    self.fresh[FRESH_CBV] += 1;
++                }
++                if seen_before(key) {
++                    self.fresh[FRESH_SEEN] += 1;
++                    if !group.has_cbv {
++                        self.fresh[FRESH_SEEN_NO_CBV] += 1;
++                    }
++                }
++                tsc()
++            };
+             self.dynamic
+                 .push((std::ptr::from_ref(heap) as usize, first, n));
+             // The title's own slots of this table: what the draw reads of
+@@ -3712,11 +3767,17 @@ impl State {
+             // They are such a table's, whatever they hold. (Of a big one,
+             // which may lie over slots shaders pick by index, only the ones
+             // the shader names.)
++            #[cfg(feature = "diagnostics")]
++            let loop_from = tsc();
+             if let Some(title) = title_first {
+                 for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                     host.slot_tabled(title + k);
+                 }
+             }
++            #[cfg(feature = "diagnostics")]
++            {
++                self.fresh[T_TITLE_LOOP] += tsc().wrapping_sub(loop_from);
++            }
+             let list_views = crate::descriptor::host::list_views();
+             if self.recording == 0 {
+                 static NEXT: AtomicU64 = AtomicU64::new(1);
+@@ -3727,6 +3788,15 @@ impl State {
+             // used-resource list names (descriptor arrays).
+             for k in 0..n {
+                 let index = first + k;
++                #[cfg(feature = "diagnostics")]
++                let slot_from = tsc();
++                #[cfg(feature = "diagnostics")]
++                let mut slot_kind = SLOT_NULL;
++                #[cfg(feature = "diagnostics")]
++                let mut note = |fresh: &mut [u64; FRESH_N], kind: usize| {
++                    fresh[kind] += 1;
++                    fresh[kind + 1] += tsc().wrapping_sub(slot_from);
++                };
+                 // A view this list has made before: its descriptor copied,
+                 // and nothing more if nothing changed in the list since.
+                 if list_views
+@@ -3767,6 +3837,8 @@ impl State {
+                     if was != (listed.ready, listed.tabled) {
+                         crate::descriptor::host::note_listed(recording, words, listed);
+                     }
++                    #[cfg(feature = "diagnostics")]
++                    note(&mut self.fresh, SLOT_LISTED);
+                     continue;
+                 }
+                 let used = group.entry(k);
+@@ -3779,6 +3851,8 @@ impl State {
+                                 Some(shadow) => {
+                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                         crate::port_cbv::in_place(size);
++                                        #[cfg(feature = "diagnostics")]
++                                        note(&mut self.fresh, SLOT_CONST_PLACE);
+                                         continue;
+                                     }
+                                     crate::port_cbv::copied(false);
+@@ -3793,8 +3867,16 @@ impl State {
+                         let slot = (std::ptr::from_ref(heap) as usize, index);
+                         list.defer_constants(to, address as *const u8, size as usize, slot);
+                         host.constant_at(index, &buffer, gpu, size);
++                        #[cfg(feature = "diagnostics")]
++                        {
++                            slot_kind = SLOT_CONST_COPY;
++                        }
+                     }
+                     Some(view) => {
++                        #[cfg(feature = "diagnostics")]
++                        {
++                            slot_kind = SLOT_VIEW;
++                        }
+                         host.make_at(index, &view, &mut self.held);
+                         let kind = used.map(|u| u.kind).or_else(|| {
+                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+@@ -3823,12 +3905,32 @@ impl State {
+                         }
+                     }
+                 }
++                #[cfg(feature = "diagnostics")]
++                note(&mut self.fresh, slot_kind);
+             }
+             made.push((slot, first * 32));
++            #[cfg(feature = "diagnostics")]
++            {
++                self.fresh[FRESH_MAKE] += tsc().wrapping_sub(make_from);
++            }
++        }
++        #[cfg(feature = "diagnostics")]
++        {
++            self.fresh[FRESH_ALL] += tsc().wrapping_sub(all_from);
+         }
+         made
+     }
+ 
++    /// Adds what [`State::tables`] did in this list to [`FRESH`].
++    #[cfg(feature = "diagnostics")]
++    fn flush_fresh(&mut self) {
++        for (sum, n) in FRESH.iter().zip(std::mem::take(&mut self.fresh)) {
++            if n != 0 {
++                sum.fetch_add(n, Ordering::Relaxed);
++            }
++        }
++    }
++
+     /// The first draws, at debug level: what they bind and read
+     /// (diagnostics builds).
+     #[cfg(feature = "diagnostics")]
+@@ -4509,6 +4611,116 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
+ }
+ 
+ /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
++/// What [`State::tables`] did, summed over lists as they land, since the
++/// last [`fresh_line`] (diagnostics): whether a cache of fresh tables across
++/// lists would pay. Indices:
++#[cfg(feature = "diagnostics")]
++const FRESH_AGAIN: usize = 0; // tables found made already in the list
++#[cfg(feature = "diagnostics")]
++const FRESH_MADE: usize = 1; // tables made
++#[cfg(feature = "diagnostics")]
++const FRESH_CBV: usize = 2; // ... of them holding a constant buffer
++#[cfg(feature = "diagnostics")]
++const FRESH_SEEN: usize = 3; // ... of them a key an earlier list made too
++#[cfg(feature = "diagnostics")]
++const FRESH_SEEN_NO_CBV: usize = 4; // ... of those without a constant buffer
++#[cfg(feature = "diagnostics")]
++const FRESH_SLOTS: usize = 5; // slots made for tables made
++#[cfg(feature = "diagnostics")]
++const FRESH_HASH: usize = 6; // TSC ticks making keys
++#[cfg(feature = "diagnostics")]
++const FRESH_MAKE: usize = 7; // TSC ticks making tables
++#[cfg(feature = "diagnostics")]
++const FRESH_ALL: usize = 8; // TSC ticks in `tables`
++// Of the slots of tables made: how each was made (count, TSC ticks).
++#[cfg(feature = "diagnostics")]
++const SLOT_LISTED: usize = 9; // a view the list made before (make_listed)
++#[cfg(feature = "diagnostics")]
++const SLOT_CONST_PLACE: usize = 11; // a constant buffer read in place
++#[cfg(feature = "diagnostics")]
++const SLOT_CONST_COPY: usize = 13; // a constant buffer copied at submission
++#[cfg(feature = "diagnostics")]
++const SLOT_VIEW: usize = 15; // another view made afresh (make_at)
++#[cfg(feature = "diagnostics")]
++const SLOT_NULL: usize = 17; // nothing there (make_null)
++#[cfg(feature = "diagnostics")]
++const T_TITLE_LOOP: usize = 19; // ticks marking the title's slots tabled
++#[cfg(feature = "diagnostics")]
++const T_AGAIN: usize = 20; // ticks reusing a table made in the list
++#[cfg(feature = "diagnostics")]
++const T_DIRECT: usize = 21; // ticks for the plan's direct entries
++#[cfg(feature = "diagnostics")]
++const T_SNAPSHOT: usize = 22; // ticks deciding which groups need a snapshot
++#[cfg(feature = "diagnostics")]
++const FRESH_N: usize = 23;
++#[cfg(feature = "diagnostics")]
++static FRESH: [AtomicU64; FRESH_N] = [const { AtomicU64::new(0) }; FRESH_N];
++
++#[cfg(feature = "diagnostics")]
++fn tsc() -> u64 {
++    // SAFETY: every x86-64 processor has the time-stamp counter.
++    unsafe { core::arch::x86_64::_rdtsc() }
++}
++
++/// Whether an earlier list made a table of `key` (approximately: the last
++/// key per bucket of a table of 65,536; plain loads and stores, no locked
++/// ones, so the recording threads do not bounce a line for it).
++#[cfg(feature = "diagnostics")]
++fn seen_before(key: (u64, u32, u64)) -> bool {
++    static SEEN: [AtomicU64; 1 << 16] = [const { AtomicU64::new(0) }; 1 << 16];
++    let mut x = key.0 ^ (u64::from(key.1) << 40) ^ key.2.rotate_left(17);
++    x ^= x >> 31;
++    x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
++    x ^= x >> 29;
++    let print = x | 1;
++    let bucket = &SEEN[(x >> 48) as usize];
++    let was = bucket.load(Ordering::Relaxed) == print;
++    if !was {
++        bucket.store(print, Ordering::Relaxed);
++    }
++    was
++}
++
++/// The line of what [`State::tables`] did per frame (diagnostics).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn fresh_line(frames: f64) {
++    static CLOCK: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
++    let &(since, ticks) = CLOCK.get_or_init(|| (std::time::Instant::now(), tsc()));
++    let secs = since.elapsed().as_secs_f64();
++    // TSC ticks per millisecond, from the run so far.
++    let per_ms = if secs > 0.5 { tsc().wrapping_sub(ticks) as f64 / secs / 1e3 } else { 0.0 };
++    let f: Vec<f64> = FRESH.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
++    let ms = |t: f64| if per_ms > 0.0 { t / per_ms } else { 0.0 };
++    tracing::info!(
++        "fresh tables per frame: {:.0} found made in the list, {:.0} made ({:.0} with a constant buffer, {:.0} slots); \
++         of those made {:.0} a key an earlier list made too ({:.0} without a constant buffer); recording threads' \
++         time in them {:.1} ms, {:.1} of it making keys, {:.1} making tables",
++        f[FRESH_AGAIN],
++        f[FRESH_MADE],
++        f[FRESH_CBV],
++        f[FRESH_SLOTS],
++        f[FRESH_SEEN],
++        f[FRESH_SEEN_NO_CBV],
++        ms(f[FRESH_ALL]),
++        ms(f[FRESH_HASH]),
++        ms(f[FRESH_MAKE]),
++    );
++    tracing::info!(
++        "fresh tables' slots per frame: {:.0} views the list made before {:.1} ms, {:.0} constant buffers in place {:.1} ms, \
++         {:.0} copied {:.1} ms, {:.0} other views made {:.1} ms, {:.0} nothing {:.1} ms; marking title slots {:.1} ms, \
++         reusing tables {:.1} ms, direct entries {:.1} ms, snapshot decisions {:.1} ms",
++        f[SLOT_LISTED], ms(f[SLOT_LISTED + 1]),
++        f[SLOT_CONST_PLACE], ms(f[SLOT_CONST_PLACE + 1]),
++        f[SLOT_CONST_COPY], ms(f[SLOT_CONST_COPY + 1]),
++        f[SLOT_VIEW], ms(f[SLOT_VIEW + 1]),
++        f[SLOT_NULL], ms(f[SLOT_NULL + 1]),
++        ms(f[T_TITLE_LOOP]),
++        ms(f[T_AGAIN]),
++        ms(f[T_DIRECT]),
++        ms(f[T_SNAPSHOT]),
++    );
++}
++
+ struct FreshTable {
+     first: u32,
+     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 9a3897d..3b22bdd 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -9884,6 +9884,8 @@ impl Meter {
+             crate::shadow::back_line(frames);
+             #[cfg(feature = "diagnostics")]
+             split_line(frames);
++            #[cfg(feature = "diagnostics")]
++            crate::draw::fresh_line(frames);
+             {
+                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                 if passes + compares > 0.0 {

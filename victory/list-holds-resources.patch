@@ -1,0 +1,256 @@
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index ad90340..45ee7b9 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -855,6 +855,18 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
+ /// Gives back dynamic slots of the host heap behind the title heap at
+ /// `heap`, if that heap still exists.
+ #[cfg(windows)]
++/// Before [`release_dynamic`]: the slots hold what the list made them view
++/// ([`host::HostHeap::keep_listed`]).
++pub(crate) fn keep_listed(heap: usize, first: u32, n: u32, held: &host::Held) {
++    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
++    if heaps.iter().any(|&(_, _, h)| h == heap)
++        // SAFETY: registered heaps are live (removed when dropped).
++        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
++    {
++        host.keep_listed(first, n, held);
++    }
++}
++
+ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+     if heaps.iter().any(|&(_, _, h)| h == heap)
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index cffd736..c88d413 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -170,6 +170,10 @@ pub(crate) struct HostHeap {
+     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
+     /// made for a draw takes it, and lets go of what the slot held under it).
+     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
++    /// For a dynamic slot whose list holds what it views ([`Held`]): that
++    /// resource, by address (0: none), for the slot to hold when the list
++    /// has run ([`HostHeap::keep_listed`]).
++    viewing: Box<[std::sync::atomic::AtomicUsize]>,
+     /// Where the search for free dynamic slots starts, and which are taken
+     /// (by lists not yet reset).
+     next: Mutex<(u32, Vec<bool>)>,
+@@ -1769,6 +1773,7 @@ impl HostHeap {
+             waiting: Mutex::default(),
+             away: Mutex::default(),
+             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
++            viewing: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+             next: Mutex::new((0, vec![false; extra as usize])),
+             free: std::sync::atomic::AtomicU32::new(extra),
+             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+@@ -2812,14 +2817,23 @@ impl HostHeap {
+ 
+     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
+     /// host cannot.
+-    pub(crate) fn make_at(&self, index: u32, view: &View) {
++    pub(crate) fn make_at(&self, index: u32, view: &View, held: &mut Held) {
+         let kept = make_twinned(view, self.at(index), self.twin(index));
+         if kept.is_none() {
+             null_for(view, self.at(index));
+         }
+         self.put(index);
+         self.twin_made(index, kept.is_some() && twinned(view));
+-        self.keep(index, kept.flatten());
++        if index >= self.count && list_holds() {
++            // What the slot held stays until the list lands (`keep_listed`).
++            let resource = kept.flatten();
++            self.viewing_is(index, resource.as_ref());
++            if let Some(resource) = resource {
++                held.hold(resource);
++            }
++        } else {
++            self.keep(index, kept.flatten());
++        }
+     }
+ 
+     /// Makes slot `index` (a dynamic one) the view the record `words` names,
+@@ -2827,7 +2841,7 @@ impl HostHeap {
+     /// made one, else as [`HostHeap::make_at`] does, and keeps that
+     /// ([`ListViews`]). What is known of the record in this recording;
+     /// `None` (the slot is not made): not a view kept so.
+-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
++    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32, held: &mut Held) -> Option<Listed> {
+         if self.sampler {
+             return None;
+         }
+@@ -2867,7 +2881,14 @@ impl HostHeap {
+             } else {
+                 self.clear_twin(index);
+             }
+-            self.keep(index, made.kept.clone());
++            if index >= self.count && list_holds() {
++                self.viewing_is(index, made.kept.as_ref());
++                if let Some(resource) = &made.kept {
++                    held.hold_ref(resource);
++                }
++            } else {
++                self.keep(index, made.kept.clone());
++            }
+             Some(made.listed)
+         })
+     }
+@@ -2925,6 +2946,9 @@ impl HostHeap {
+ 
+     /// Slot `index` now views `resource` (or nothing of the host's).
+     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
++        if let Some(viewing) = self.viewing.get(index as usize) {
++            viewing.store(0, std::sync::atomic::Ordering::Relaxed);
++        }
+         let Some(slot) = self.kept.get(index as usize) else {
+             return;
+         };
+@@ -2944,6 +2968,31 @@ impl HostHeap {
+         }
+     }
+ 
++    fn viewing_is(&self, index: u32, resource: Option<&ID3D12Resource>) {
++        use windows::core::Interface;
++        if let Some(viewing) = self.viewing.get(index as usize) {
++            viewing.store(resource.map_or(0, |r| r.as_raw() as usize), std::sync::atomic::Ordering::Relaxed);
++        }
++    }
++
++    /// The list that had slots `first..first + n` has run: each of them that
++    /// still views what the list made it view holds that now, as every slot
++    /// did before lists held them. A slot given back goes on naming it, and
++    /// shaders that index the heap read it (`kept`).
++    pub(crate) fn keep_listed(&self, first: u32, n: u32, held: &Held) {
++        for index in first..first.saturating_add(n) {
++            let raw = self
++                .viewing
++                .get(index as usize)
++                .map_or(0, |v| v.swap(0, std::sync::atomic::Ordering::Relaxed));
++            if raw != 0
++                && let Some(resource) = held.0.get(&raw)
++            {
++                self.keep(index, Some(resource.clone()));
++            }
++        }
++    }
++
+     /// What slot `index` views.
+     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+@@ -3460,8 +3509,13 @@ impl HostHeap {
+     /// that is brought up to date for it).
+     #[cfg(feature = "diagnostics")]
+     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
++        let raw = windows::core::Interface::as_raw(buffer) as usize;
++        // A list's slot views what `viewing` names until the list lands.
++        if let Some(v) = self.viewing.get(index as usize).map(|v| v.load(std::sync::atomic::Ordering::Relaxed)).filter(|&v| v != 0) {
++            return Some(v == raw);
++        }
+         let shown = self.kept_in(index)?;
+-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
++        Some(windows::core::Interface::as_raw(&shown) as usize == raw)
+     }
+ 
+     /// What the queue of textures picked by index knows of title slot
+@@ -6215,6 +6269,47 @@ pub(crate) fn list_views() -> bool {
+     crate::toggled!("VICTORY_LIST_VIEWS")
+ }
+ 
++/// Whether a list holds the resources its dynamic slots view ([`Held`])
++/// instead of each slot holding its own (`VICTORY_LIST_HOLDS=0`: each slot).
++///
++/// A slot's hold took a reference on every descriptor made for a draw and
++/// mostly let it go again at once (the slot held that resource already):
++/// two locked adds on the resource's count, from eight recording threads
++/// on the same few resources, 4.5 % of their time (systrace2, 2026-11-29).
++fn list_holds() -> bool {
++    crate::toggled!("VICTORY_LIST_HOLDS")
++}
++
++/// The host resources a list's dynamic slots view, one reference each for
++/// the list, by address: given up when its submission has run
++/// ([`crate::draw::State::tables_done`]), when its dynamic slots are. Then
++/// each of those slots holds what it views ([`HostHeap::keep_listed`]):
++/// given back, a slot goes on naming it and shaders that index the heap
++/// read it. Until then a slot keeps what it held before the list made it
++/// (its lock is only taken at landing, off the recording threads; model:
++/// ~/victory-nix/model/lifetime.qnt, keepLate).
++#[derive(Default)]
++pub(crate) struct Held(crate::host::ByCopy<ID3D12Resource>);
++
++impl Held {
++    fn hold_ref(&mut self, resource: &ID3D12Resource) {
++        use windows::core::Interface;
++        self.0.entry(resource.as_raw() as usize).or_insert_with(|| resource.clone());
++    }
++
++    fn hold(&mut self, resource: ID3D12Resource) {
++        use windows::core::Interface;
++        self.0.entry(resource.as_raw() as usize).or_insert(resource);
++    }
++
++    /// Lets go of them once every submission running now has finished.
++    pub(crate) fn retire(&mut self) {
++        if !self.0.is_empty() {
++            crate::host::retire(std::mem::take(&mut self.0));
++        }
++    }
++}
++
+ /// What stands in for a null constant buffer view: a view of
+ /// `crate::draw::null_root`'s zeros. On AMD vkd3d-proton reads constant
+ /// buffers by raw address without a bound, and a null view is address 0:
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index e6d8c89..e7f290a 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -441,10 +441,17 @@ pub(crate) struct State {
+     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
+     /// (0: it has none yet).
+     recording: u64,
++    /// The host resources its dynamic slots view, held as long as they are.
++    held: crate::descriptor::host::Held,
+ }
+ 
+ impl Drop for State {
+     fn drop(&mut self) {
++        // As tables_done: the slots hold what they view, then the list lets go.
++        for &(heap, first, n) in &self.dynamic {
++            crate::descriptor::keep_listed(heap, first, n, &self.held);
++        }
++        self.held.retire();
+         for &(heap, first, n) in &self.dynamic {
+             crate::descriptor::release_dynamic(heap, first, n);
+         }
+@@ -460,6 +467,13 @@ impl State {
+     /// shortcut: a list the title runs a second time without a reset then
+     /// reads slots others may have taken (logged once).
+     pub(crate) fn tables_done(&mut self) {
++        // The slots hold what they view, then the list lets go (through the
++        // bury lag), then the slots are given back: in that order, as
++        // checked in ~/victory-nix/model/lifetime.qnt (keepLate).
++        for &(heap, first, n) in &self.dynamic {
++            crate::descriptor::keep_listed(heap, first, n, &self.held);
++        }
++        self.held.retire();
+         if self.tables_gone && self.dynamic.is_empty() {
+             return;
+         }
+@@ -3717,7 +3731,7 @@ impl State {
+                 // and nothing more if nothing changed in the list since.
+                 if list_views
+                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+-                    && let Some(mut listed) = host.make_listed(recording, words, index)
++                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut self.held)
+                 {
+                     let kind = group
+                         .entry(k)
+@@ -3781,7 +3795,7 @@ impl State {
+                         host.constant_at(index, &buffer, gpu, size);
+                     }
+                     Some(view) => {
+-                        host.make_at(index, &view);
++                        host.make_at(index, &view, &mut self.held);
+                         let kind = used.map(|u| u.kind).or_else(|| {
+                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                         });

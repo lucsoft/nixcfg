@@ -1,0 +1,114 @@
+From 19a5f17c43933e2e3f90a8f924aa26ceb5d2cdf3 Mon Sep 17 00:00:00 2001
+From: lucsoft <mail@lucsoft.de>
+Date: Sun, 29 Nov 2026 23:05:36 +0100
+Subject: [PATCH] capture: VICTORY_DUMP_ON=<file> dumps the frames after the
+ file appears
+
+VICTORY_DUMP_FULL=1 saves the targets at full size.
+---
+ crates/victory-gpu/src/capture.rs | 55 ++++++++++++++++++++++++++-----
+ crates/victory-gpu/src/queue.rs   |  1 +
+ 2 files changed, 47 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-gpu/src/capture.rs b/crates/victory-gpu/src/capture.rs
+index 7e2e39b1..87cd5c91 100644
+--- a/crates/victory-gpu/src/capture.rs
++++ b/crates/victory-gpu/src/capture.rs
+@@ -47,7 +47,40 @@ pub(crate) fn listed(n: u64) -> bool {
+     });
+     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
+     let after = n.wrapping_sub(first);
+-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
++    let on = ON_FROM.load(std::sync::atomic::Ordering::Relaxed);
++    named
++        || (on..ON_UNTIL.load(std::sync::atomic::Ordering::Relaxed)).contains(&n)
++        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
++}
++
++/// Frames armed by [`poll_trigger`]: `ON_FROM..ON_UNTIL`.
++static ON_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
++static ON_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// `VICTORY_DUMP_ON=<file>` (a Windows path, e.g. `Z:\tmp\victory-dump-now`):
++/// once the file shows up it is deleted and the next
++/// `VICTORY_DUMP_ON_FRAMES` frames (default 1) are listed, as if named in
++/// `VICTORY_CAPTURE_FRAMES`. Counted from the second frame after the
++/// present that saw it: the title records ahead, so the next one may
++/// already be half drawn. Checked every 4th present.
++pub(crate) fn poll_trigger(frame: u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
++    let Some(file) = FILE.get_or_init(|| std::env::var_os("VICTORY_DUMP_ON").map(PathBuf::from)) else {
++        return;
++    };
++    if !frame.is_multiple_of(4) || frame < ON_UNTIL.load(Relaxed) || !file.exists() {
++        return;
++    }
++    let _ = std::fs::remove_file(file);
++    let count = std::env::var("VICTORY_DUMP_ON_FRAMES")
++        .ok()
++        .and_then(|c| c.trim().parse::<u64>().ok())
++        .unwrap_or(1)
++        .max(1);
++    ON_UNTIL.store(frame + 2 + count, Relaxed);
++    ON_FROM.store(frame + 2, Relaxed);
++    tracing::info!(from = frame + 2, count, "VICTORY_DUMP_ON: frames armed");
+ }
+ 
+ /// With a capture folder, for the frames [`listed`]: `what` is added to
+@@ -157,20 +190,22 @@ pub(crate) fn wanted(n: u64) -> bool {
+ 
+ /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
+ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
++    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows, 2);
+ }
+ 
+-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
+-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
++/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, every `step`th pixel of
++/// every `step`th row (2: half size).
++fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], step: u32) {
+     let Some(folder) = folder() else { return };
+-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
++    let (w, h) = ((width / step).max(1), (height / step).max(1));
++    let step = step as usize;
++    // Filter byte 0 per row, then RGB of the pixels kept.
+     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+     for y in 0..h as usize {
+         raw.push(0);
+-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
++        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
+         for x in 0..w as usize {
+-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
++            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
+             if bgra {
+                 raw.extend([p[2], p[1], p[0]]);
+             } else {
+@@ -467,7 +502,9 @@ fn dump_one(
+                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
+                 d.Width, d.Height, d.Format.0
+             );
+-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
++            // `VICTORY_DUMP_FULL=1`: targets at full size.
++            let step = if crate::switch::on("VICTORY_DUMP_FULL") { 1 } else { 2 };
++            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba, step);
+         } else {
+             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
+         }
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index f6d64314..273df327 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -983,6 +983,7 @@ extern "system" fn present(
+     #[cfg(all(windows, feature = "diagnostics"))]
+     {
+         crate::capture::frame_drew(frame, crate::draw::drawn());
++        crate::capture::poll_trigger(frame);
+         if crate::capture::listed(frame) {
+             before_sync();
+             crate::capture::dump_targets(frame);
+-- 
+2.56.0
+

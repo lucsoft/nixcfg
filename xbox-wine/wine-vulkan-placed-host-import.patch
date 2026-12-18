@@ -1,5 +1,7 @@
---- a/dlls/win32u/vulkan.c	2026-11-29 11:02:57.011829467 +0100
-+++ b/dlls/win32u/vulkan.c	2026-11-29 11:10:17.470270020 +0100
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 3265d74..131c2e2 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
 @@ -26,6 +26,7 @@
  
  #include <dlfcn.h>
@@ -8,7 +10,7 @@
  #include <unistd.h>
  
  #include "ntstatus.h"
-@@ -120,6 +121,9 @@
+@@ -120,6 +121,9 @@ struct device_memory
      struct vulkan_device_memory obj;
      VkDeviceSize size;
      void *vm_map;
@@ -18,7 +20,7 @@
  
      D3DKMT_HANDLE local;
      D3DKMT_HANDLE global;
-@@ -666,6 +670,45 @@
+@@ -665,6 +669,70 @@ static void win32u_vkDestroyInstance( VkInstance client_instance, const VkAlloca
      free( instance );
  }
  
@@ -30,6 +32,31 @@
 + * anonymous (Wine's sections). Other views of the memory that was there
 + * no longer see the same bytes. WINE_VK_PLACED_HOST_IMPORT=1 turns it on;
 + * not for WoW64, which places maps of its own. */
++/* ntdll's write watch over a placed import (ntdll_placed_write_watch in ntdll.so, from
++ * wine-virtual-placed-writewatch.patch): the kernel's write watch sees no write to the driver's
++ * pages, ntdll watches them with page protections instead. Nothing without that ntdll or with
++ * WINE_VK_PLACED_WRITE_WATCH=0. */
++#define PLACED_WW_END     0
++#define PLACED_WW_PREPARE 1
++#define PLACED_WW_APPLY   2
++#define PLACED_WW_CANCEL  3
++static void placed_write_watch( void *pointer, SIZE_T size, ULONG op )
++{
++    static NTSTATUS (*func)( void *, SIZE_T, ULONG );
++    static int looked;
++
++    if (!looked)
++    {
++        /* WINE_VK_PLACED_WRITE_WATCH=0: placed imports stay unwatched, as before */
++        const char *v = getenv( "WINE_VK_PLACED_WRITE_WATCH" );
++        if (v && *v == '0') func = NULL;
++        else if (!(func = dlsym( RTLD_DEFAULT, "ntdll_placed_write_watch" )))
++            WARN( "no ntdll_placed_write_watch: writes to placed imports stay unwatched\n" );
++        looked = 1;
++    }
++    if (func) func( pointer, size, op );
++}
++
 +static BOOL placed_import_wanted(void)
 +{
 +    static int wanted = -1;
@@ -64,7 +91,7 @@
  static VkResult convert_device_create_info( struct vulkan_physical_device *physical_device, VkDeviceCreateInfo *info,
                                              struct mempool *pool, struct vulkan_device *device )
  {
-@@ -713,6 +756,22 @@
+@@ -715,6 +783,22 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
          device->extensions.has_VK_KHR_external_memory = 1;
          device->extensions.has_VK_EXT_external_memory_host = 1;
      }
@@ -87,7 +114,7 @@
  
      /* win32u uses VkSwapchainPresentScalingCreateInfoEXT if available. */
      if (device->extensions.has_VK_KHR_swapchain && instance->extensions.has_VK_EXT_surface_maintenance1 &&
-@@ -877,7 +936,7 @@
+@@ -898,7 +982,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
      struct device_memory *memory;
      BOOL nt_shared = FALSE;
      uint32_t mem_flags;
@@ -96,7 +123,7 @@
      VkResult res;
  
      for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
-@@ -902,6 +961,13 @@
+@@ -923,6 +1007,13 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
              break;
          case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
              pointer_info = (VkImportMemoryHostPointerInfoEXT *)*next;
@@ -110,7 +137,7 @@
              break;
          case VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
              import_win32 = (VkImportMemoryWin32HandleInfoKHR *)*next;
-@@ -982,6 +1048,39 @@
+@@ -1002,6 +1093,44 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
  
      if ((res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory ))) goto failed;
  
@@ -133,14 +160,19 @@
 +         * between the copy and the map are lost: done where nothing writes. */
 +        if (!(bytes = malloc( size ))) { res = VK_ERROR_OUT_OF_HOST_MEMORY; goto failed; }
 +        memcpy( bytes, placed_pointer, size );
++        placed_write_watch( placed_pointer, size, PLACED_WW_PREPARE );
 +        if ((res = device->p_vkMapMemory2KHR( device->host.device, &map_info, &data )) || data != placed_pointer)
 +        {
 +            ERR( "placed map over %p (%#zx bytes) failed: %d, %p\n", placed_pointer, (size_t)size, res, data );
++            placed_write_watch( placed_pointer, size, PLACED_WW_CANCEL );
 +            free( bytes );
 +            if (!res) res = VK_ERROR_MEMORY_MAP_FAILED;
 +            goto failed;
 +        }
 +        memcpy( placed_pointer, bytes, size );
++        /* The driver's pages are read-write: pages not written since the last reset lose
++         * PROT_WRITE again, so the first write is seen. */
++        placed_write_watch( placed_pointer, size, PLACED_WW_APPLY );
 +        free( bytes );
 +        mapping = placed_pointer;
 +        memory->placed_import = TRUE;
@@ -150,7 +182,7 @@
      if (export_info)
      {
          if (!memory->local)
-@@ -1037,7 +1136,18 @@
+@@ -1059,7 +1188,24 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
      if (!client_memory) return;
      memory = device_memory_from_handle( client_memory );
  
@@ -163,14 +195,20 @@
 +        const VkMemoryUnmapInfoKHR info = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .memory = memory->obj.host.device_memory};
 +        device->p_vkUnmapMemory2KHR( device->host.device, &info );
 +        if (mmap( memory->vm_map, memory->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) == MAP_FAILED)
++        {
 +            ERR( "nothing mapped at %p any more\n", memory->vm_map );
++            placed_write_watch( memory->vm_map, memory->size, PLACED_WW_CANCEL );
++        }
++        /* The stand-in pages are watched as before the import (and get the page
++         * protections the view asks for). */
++        else placed_write_watch( memory->vm_map, memory->size, PLACED_WW_END );
 +        memory->vm_map = NULL;
 +    }
 +    else if (memory->vm_map && !physical_device->external_memory_align)
      {
          const VkMemoryUnmapInfoKHR info =
          {
-@@ -1210,6 +1320,8 @@
+@@ -1232,6 +1378,8 @@ static VkResult win32u_vkUnmapMemory2KHR( VkDevice client_device, const VkMemory
      VkResult res;
  
      if (memory->vm_map && physical_device->external_memory_align) return VK_SUCCESS;
