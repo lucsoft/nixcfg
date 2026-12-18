@@ -1,6 +1,7 @@
 import Adw from 'gi://Adw?version=1';
 import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk?version=4.0';
@@ -22,6 +23,7 @@ const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
+Gio._promisify(Gio.OutputStream.prototype, 'write_all_async');
 
 const WorkshopPreview = GObject.registerClass(class WorkshopPreview extends Gtk.Picture {
     vfunc_get_request_mode() {
@@ -131,7 +133,7 @@ class WorkshopWindow {
         this.stack.add_named(this.spinner, 'loading');
         this.filterSplit = new Adw.OverlaySplitView({
             content: this.stack, min_sidebar_width: 270, max_sidebar_width: 330,
-            sidebar_width_fraction: 0.33, show_sidebar: false,
+            sidebar_width_fraction: 0.33, sidebar_position: Gtk.PackType.END, show_sidebar: false,
         });
         this.filterSplit.bind_property('show-sidebar', this.filterMenu, 'active',
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE);
@@ -296,37 +298,16 @@ class WorkshopWindow {
         header.append(reset);
         sidebar.append(header);
 
-        const categories = new Adw.WrapBox({
-            child_spacing: 5, line_spacing: 5, margin_start: 12, margin_end: 12,
-        });
-        sidebar.append(categories);
-
-        const includeMode = new Gtk.ToggleButton({ label: 'Include', active: true });
-        const excludeMode = new Gtk.ToggleButton({ label: 'Exclude', group: includeMode });
-        const modes = new Gtk.Box({ halign: Gtk.Align.START, margin_start: 12 });
-        modes.add_css_class('linked');
-        modes.append(includeMode);
-        modes.append(excludeMode);
-        sidebar.append(modes);
-
-        const filters = new Gtk.Stack({ vhomogeneous: false, vexpand: true });
-        sidebar.append(filters);
+        const sections = new Adw.PreferencesGroup({ margin_start: 12, margin_end: 12, margin_bottom: 12 });
+        sidebar.append(new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER, child: sections, vexpand: true,
+        }));
         const rules = [];
-        const setState = (rule, state) => {
-            rule.state = state;
-            rule.button.active = state !== null;
-            rule.icon.visible = state !== null;
-            rule.icon.icon_name = state === 'exclude' ? 'list-remove-symbolic' : 'object-select-symbolic';
-            rule.button.remove_css_class('suggested-action');
-            rule.button.remove_css_class('workshop-excluded');
-            if (state)
-                rule.button.add_css_class(state === 'include' ? 'suggested-action' : 'workshop-excluded');
-            rule.button.tooltip_text = state === 'include'
-                ? `Included: ${rule.label}`
-                : state === 'exclude' ? `Excluded: ${rule.label}` : rule.label;
-            if (rule.searchable)
-                rule.button.get_parent().visible = state !== null;
-        };
+        const groupsWithRules = [];
+        const actions = new Gio.SimpleActionGroup();
+        const choose = new Gio.SimpleAction({ name: 'choose', parameter_type: new GLib.VariantType('(is)') });
+        actions.add_action(choose);
+        sidebar.insert_action_group('tags', actions);
 
         const createChips = () => {
             const chips = new Gtk.FlowBox({
@@ -336,58 +317,61 @@ class WorkshopWindow {
             chips.add_css_class('workshop-tags');
             return chips;
         };
-        const refreshSuggestions = [];
-        const categoryButtons = [];
-        for (const [index, group] of available.entries()) {
-            const category = new Gtk.ToggleButton({ label: group.name });
-            if (categoryButtons.length)
-                category.group = categoryButtons[0];
-            category.add_css_class('workshop-category');
-            category.connect('toggled', () => {
-                if (category.active)
-                    filters.visible_child_name = String(index);
+        const createChip = rule => {
+            const chip = new Gtk.MenuButton({
+                child: new Gtk.Label({ label: rule.label, ellipsize: Pango.EllipsizeMode.END }),
+                menu_model: rule.menu,
             });
-            categoryButtons.push(category);
-            categories.append(category);
+            chip.add_css_class('workshop-tag');
+            return chip;
+        };
+        const menuItem = (label, state, index) => {
+            const item = Gio.MenuItem.new(label, null);
+            item.set_action_and_target_value('tags.choose', new GLib.Variant('(is)', [index, state]));
+            return item;
+        };
+        const setState = (rule, state) => {
+            rule.state = state;
+            rule.button.remove_css_class('workshop-included');
+            rule.button.remove_css_class('workshop-excluded');
+            if (state)
+                rule.button.add_css_class(state === 'include' ? 'workshop-included' : 'workshop-excluded');
+            rule.button.tooltip_text = state === 'include'
+                ? `Included: ${rule.label}`
+                : state === 'exclude' ? `Excluded: ${rule.label}` : rule.label;
+            if (rule.searchable)
+                rule.button.get_parent().visible = state !== null;
+            if (rule.menu.get_n_items() === 3 && !state)
+                rule.menu.remove(2);
+            if (rule.menu.get_n_items() === 2 && state)
+                rule.menu.append_item(menuItem('Remove Filter', 'any', rule.index));
+        };
+
+        const refreshSuggestions = [];
+        for (const group of available) {
+            const groupRules = [];
             const searchable = group.name === 'Genre';
+            const row = new Adw.ExpanderRow({ title: group.name, expanded: searchable });
+            sections.add(row);
+            groupsWithRules.push({ row, groupRules });
             const chips = createChips();
             const panel = new Gtk.Box({
                 orientation: Gtk.Orientation.VERTICAL, spacing: 8,
-                margin_start: 12, margin_end: 12, margin_top: 2, margin_bottom: 12,
+                margin_start: 8, margin_end: 8, margin_top: 6, margin_bottom: 10,
             });
-            filters.add_titled(new Gtk.ScrolledWindow({
-                hscrollbar_policy: Gtk.PolicyType.NEVER, child: panel,
-            }), String(index), group.name);
+            row.add_row(new Gtk.ListBoxRow({ child: panel, activatable: false, selectable: false }));
             panel.append(chips);
-            const groupRules = [];
             for (const tag of group.tags.filter(tag => !tag.admin_only)) {
-                const label = tag.display_name;
-                const icon = new Gtk.Image();
-                const caption = new Gtk.Box({ spacing: 4, halign: Gtk.Align.CENTER });
-                caption.append(icon);
-                caption.append(new Gtk.Label({ label, ellipsize: Pango.EllipsizeMode.END }));
-                if (searchable)
-                    caption.append(new Gtk.Image({ icon_name: 'window-close-symbolic' }));
-                const button = new Gtk.ToggleButton({ child: caption });
-                button.add_css_class('workshop-tag');
-                const rule = { tag: tag.name, label, button, icon, searchable };
+                const index = rules.length;
+                const menu = new Gio.Menu();
+                menu.append_item(menuItem('Include', 'include', index));
+                menu.append_item(menuItem('Exclude', 'exclude', index));
+                const rule = { index, tag: tag.name, label: tag.display_name, menu, searchable, groupRules,
+                    exclusive: group.htmlelement === 'select' };
+                rule.button = createChip(rule);
                 groupRules.push(rule);
                 rules.push(rule);
-                chips.append(button);
-                button.connect('clicked', () => {
-                    const mode = excludeMode.active ? 'exclude' : 'include';
-                    const next = searchable || rule.state === mode ? null : mode;
-                    if (next === 'include' && group.htmlelement === 'select') {
-                        for (const other of groupRules) {
-                            if (other !== rule && other.state === 'include')
-                                setState(other, null);
-                        }
-                    }
-                    setState(rule, next);
-                    for (const refresh of refreshSuggestions)
-                        refresh();
-                    saveFilters();
-                });
+                chips.append(rule.button);
             }
 
             if (searchable) {
@@ -396,15 +380,8 @@ class WorkshopWindow {
                 const suggestions = createChips();
                 panel.append(suggestions);
                 const choices = groupRules.map(rule => {
-                    const button = new Gtk.Button({ label: rule.label });
-                    button.add_css_class('workshop-tag');
+                    const button = createChip(rule);
                     suggestions.append(button);
-                    button.connect('clicked', () => {
-                        setState(rule, excludeMode.active ? 'exclude' : 'include');
-                        refresh();
-                        saveFilters();
-                        search.grab_focus();
-                    });
                     return { rule, button };
                 });
                 const refresh = () => {
@@ -420,19 +397,24 @@ class WorkshopWindow {
                 search.connect('search-changed', refresh);
                 search.connect('activate', () => {
                     refresh();
-                    choices.find(({ button }) => button.get_parent().visible)?.button.emit('clicked');
+                    choices.find(({ button }) => button.get_parent().visible)?.button.popup();
                 });
             }
         }
-        const genre = available.findIndex(group => group.name === 'Genre');
-        categoryButtons[Math.max(0, genre)].active = true;
+        const updateGroups = () => {
+            for (const { row, groupRules } of groupsWithRules) {
+                const count = groupRules.filter(rule => rule.state).length;
+                row.subtitle = count ? `${count} selected` : '';
+            }
+            for (const refresh of refreshSuggestions)
+                refresh();
+        };
         for (const rule of rules) {
             const state = this.tags.include.includes(rule.tag) ? 'include' :
                 this.tags.exclude.includes(rule.tag) ? 'exclude' : null;
             setState(rule, state);
         }
-        for (const refresh of refreshSuggestions)
-            refresh();
+        updateGroups();
         this.filterMenu.sensitive = true;
         reset.sensitive = Boolean(this.tags.include.length || this.tags.exclude.length);
 
@@ -449,11 +431,23 @@ class WorkshopWindow {
                 return GLib.SOURCE_REMOVE;
             });
         };
+        choose.connect('activate', (_action, parameter) => {
+            const [index, value] = parameter.deep_unpack();
+            const rule = rules[index];
+            if (value === 'include' && rule.exclusive) {
+                for (const other of rule.groupRules) {
+                    if (other !== rule && other.state === 'include')
+                        setState(other, null);
+                }
+            }
+            setState(rule, value === 'any' ? null : value);
+            updateGroups();
+            saveFilters();
+        });
         reset.connect('clicked', () => {
             for (const rule of rules)
                 setState(rule, null);
-            for (const refresh of refreshSuggestions)
-                refresh();
+            updateGroups();
             saveFilters();
         });
     }
@@ -702,9 +696,11 @@ class WorkshopWindow {
             margin_top: 12, margin_bottom: 16, margin_start: 16, margin_end: 16,
         });
         toolbar.set_content(form);
-        const account = new Adw.EntryRow({ title: 'Steam account name', text: this.downloadAccount ?? '' });
+        const account = new Adw.EntryRow({
+            title: 'Steam account name', text: this.settings.get_string('workshop-steam-account'),
+        });
         const group = new Adw.PreferencesGroup({
-            description: 'Use the Steam account that owns Wallpaper Engine. SteamCMD will ask for your password and Steam Guard if needed.',
+            description: 'Use the Steam account that owns Wallpaper Engine.',
         });
         group.add(account);
         form.append(group);
@@ -715,14 +711,15 @@ class WorkshopWindow {
         const sync = () => { start.sensitive = validAccount(); };
         account.connect('changed', sync);
         sync();
-        start.connect('clicked', () => {
-            this.downloadAccount = account.text;
-            this.runDownload(item, dialog, toolbar, form);
+        start.connect('clicked', () => this.runDownload(item, account.text, dialog, toolbar, form));
+        account.connect('entry-activated', () => {
+            if (validAccount())
+                start.emit('clicked');
         });
         dialog.present(this.window);
     }
 
-    runDownload(item, dialog, toolbar, form) {
+    runDownload(item, account, dialog, toolbar, form) {
         const root = steamCmdDirectory;
         const isolatedHome = GLib.build_filenamev([root, 'home']);
         if (GLib.mkdir_with_parents(isolatedHome, 0o700) < 0) {
@@ -730,6 +727,7 @@ class WorkshopWindow {
             return;
         }
         const environment = [
+            'LC_ALL=C',
             `WPEBG_STEAMCMD_ROOT=${root}`,
             `HOME=${isolatedHome}`,
             `XDG_DATA_HOME=${isolatedHome}/.local/share`,
@@ -737,39 +735,132 @@ class WorkshopWindow {
             `XDG_CACHE_HOME=${isolatedHome}/.cache`,
         ];
         const terminal = new Vte.Terminal({
-            vexpand: true, height_request: 250, scrollback_lines: 200, allow_hyperlink: false,
+            height_request: 220, scrollback_lines: 200, allow_hyperlink: false,
         });
-        const status = new Gtk.Label({
-            label: 'SteamCMD is downloading this wallpaper. Respond to any sign-in prompts below.',
-            wrap: true, xalign: 0, margin_bottom: 8,
-        });
-        const cancel = new Gtk.Button({ label: 'Cancel Download', halign: Gtk.Align.END, margin_top: 8 });
+        const status = new Gtk.Label({ label: 'Starting SteamCMD', wrap: true, xalign: 0 });
+        const bar = new Gtk.ProgressBar();
+        const prompt = new Adw.PreferencesGroup({ visible: false });
+        const secret = new Adw.PasswordEntryRow({ show_apply_button: true });
+        prompt.add(secret);
+        const details = new Gtk.Expander({ label: 'SteamCMD Log' });
+        details.set_child(new Gtk.ScrolledWindow({ child: terminal, hscrollbar_policy: Gtk.PolicyType.NEVER }));
+        const cancel = new Gtk.Button({ label: 'Cancel Download', halign: Gtk.Align.END, margin_top: 6 });
         const progress = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+            orientation: Gtk.Orientation.VERTICAL, spacing: 10,
             margin_top: 12, margin_bottom: 16, margin_start: 16, margin_end: 16,
         });
-        progress.append(status);
-        progress.append(new Gtk.ScrolledWindow({ child: terminal, hscrollbar_policy: Gtk.PolicyType.NEVER, vexpand: true }));
-        progress.append(cancel);
+        for (const widget of [status, bar, prompt, details, cancel])
+            progress.append(widget);
         toolbar.set_content(progress);
         dialog.can_close = false;
-        terminal.grab_focus();
 
         let finished = false;
         let cancelling = false;
+        let fraction = null;
+        let promptKey;
+        let answeredKey;
+        const pulse = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            if (fraction === null && !prompt.visible)
+                bar.pulse();
+            return GLib.SOURCE_CONTINUE;
+        });
+        const showProgress = value => {
+            fraction = value;
+            bar.show_text = value !== null;
+            if (value !== null)
+                bar.fraction = value;
+        };
+        terminal.connect('contents-changed', () => {
+            if (finished || cancelling)
+                return;
+            const [, row] = terminal.get_cursor_position();
+            const [output] = terminal.get_text_range_format(
+                Vte.Format.TEXT, Math.max(0, row - 4), 0, row, terminal.get_column_count());
+            if (!output)
+                return;
+            const line = output.trimEnd().split('\n').at(-1)?.trim() ?? '';
+            const password = /^password:$/i.test(line);
+            const guard = /^(?:(?:please )?enter (?:the |your )?)?(?:(?:steam[ -]?)?guard|two[ -]factor|auth(?:entication|enticator)?|email|confirmation)?\s*code:$/i.test(line);
+            if (password || guard) {
+                promptKey = `${row}:${line}`;
+                if (promptKey !== answeredKey && !prompt.visible) {
+                    secret.title = password ? 'Steam password' : 'Steam Guard code';
+                    status.label = password ? 'Sign in to Steam' : 'Verify your Steam sign-in';
+                    showProgress(null);
+                    prompt.visible = true;
+                    secret.grab_focus();
+                }
+                return;
+            }
+
+            promptKey = null;
+            if (prompt.visible) {
+                secret.text = '';
+                prompt.visible = false;
+            }
+            const percentage = line.match(/\[\s*(\d+(?:\.\d+)?)%\]|\bprogress:\s*(\d+(?:\.\d+)?)\s*%?/i);
+            if (percentage) {
+                status.label = percentage[1] ? 'Updating SteamCMD' : 'Downloading wallpaper';
+                showProgress(Math.min(1, Number(percentage[1] ?? percentage[2]) / 100));
+            } else if (/\b(?:Downloading item|Starting Workshop download)\b/i.test(line)) {
+                status.label = 'Downloading wallpaper from Steam';
+                showProgress(null);
+            } else if (/\b(?:Success\. Downloaded item|Download item \d+ result\s*:\s*OK)\b/i.test(line)) {
+                status.label = 'Checking the downloaded wallpaper';
+                showProgress(1);
+            } else if (/\b(?:logging in|connecting.*Steam)\b/i.test(line)) {
+                status.label = 'Connecting to Steam';
+                showProgress(null);
+            } else if (/\b(?:confirm|approve).*(?:Steam Guard|Steam Mobile|mobile app)\b/i.test(line)) {
+                status.label = 'Approve the sign-in in Steam Guard';
+                showProgress(null);
+            }
+        });
+        const sendInput = async text => {
+            const pty = terminal.get_pty();
+            if (pty) {
+                // The log can be collapsed, so write to the PTY directly.
+                const input = GioUnix.OutputStream.new(pty.get_fd(), false);
+                await input.write_all_async(new TextEncoder().encode(text), GLib.PRIORITY_DEFAULT, null);
+            }
+        };
+        const submitSecret = () => {
+            if (!prompt.visible || !promptKey || !secret.text)
+                return;
+            answeredKey = promptKey;
+            const text = secret.text + '\r';
+            secret.text = '';
+            prompt.visible = false;
+            status.label = 'Verifying Steam sign-in';
+            sendInput(text).catch(() => {
+                if (!finished && !cancelling) {
+                    answeredKey = null;
+                    prompt.visible = true;
+                    status.label = 'Could not send this response to SteamCMD. Try again.';
+                }
+            });
+        };
+        secret.connect('apply', submitSecret);
+        secret.connect('entry-activated', submitSecret);
+
         const spawn = new Gio.Cancellable();
         const finish = message => {
             if (finished)
                 return;
             finished = true;
+            GLib.Source.remove(pulse);
             dialog.can_close = true;
             terminal.input_enabled = false;
+            secret.text = '';
+            prompt.visible = false;
             this.refreshInstalled();
             if (this.installed.has(item.publishedfileid)) {
+                this.settings.set_string('workshop-steam-account', account);
                 dialog.close();
                 this.overlay.add_toast(new Adw.Toast({ title: 'Wallpaper downloaded' }));
                 return;
             }
+            bar.visible = false;
             status.label = cancelling ? 'Download cancelled' : message;
             cancel.label = 'Back';
             cancel.sensitive = true;
@@ -780,13 +871,16 @@ class WorkshopWindow {
             } else {
                 cancelling = true;
                 cancel.sensitive = false;
+                secret.text = '';
+                prompt.visible = false;
+                status.label = 'Cancelling download';
                 spawn.cancel();
-                terminal.feed_child(Uint8Array.of(3));
+                sendInput('\x03').catch(() => {});
             }
         });
         terminal.connect('child-exited', () => finish('SteamCMD did not deliver a playable video. See the output below.'));
         terminal.spawn_async(Vte.PtyFlags.DEFAULT, root,
-            [STEAMCMD, '+force_install_dir', root, '+login', this.downloadAccount,
+            [STEAMCMD, '+force_install_dir', root, '+login', account,
                 '+workshop_download_item', APP_ID, item.publishedfileid, '+quit'],
             environment, GLib.SpawnFlags.DEFAULT, null, -1, spawn, (_terminal, _pid, error) => {
                 if (error)
@@ -853,16 +947,16 @@ app.connect('startup', () => {
             background: color-mix(in srgb, var(--card-bg-color), var(--accent-bg-color) 24%);
         }
         .workshop-tags > flowboxchild { padding: 0; }
-        button.workshop-category {
+        menubutton.workshop-tag > button {
             min-height: 25px;
-            padding: 1px 8px;
-        }
-        button.workshop-tag {
-            min-height: 26px;
             padding: 1px 9px;
             border-radius: 999px;
         }
-        button.workshop-excluded:checked {
+        menubutton.workshop-included > button {
+            color: var(--accent-fg-color);
+            background: var(--accent-bg-color);
+        }
+        menubutton.workshop-excluded > button {
             color: var(--error-color);
             background: color-mix(in srgb, var(--error-color), var(--card-bg-color) 85%);
         }
