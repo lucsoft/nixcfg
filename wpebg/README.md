@@ -29,7 +29,10 @@ for downloaded videos and listings with animated or video previews on Steam.
 On x86-64,
 **Download** runs Valve's SteamCMD inside the viewer. Use the Steam account
 that owns Wallpaper Engine. The viewer shows password and Steam Guard
-prompts as native fields and displays the progress reported by SteamCMD.
+prompts as native fields if SteamCMD requests them and displays the
+progress reported by SteamCMD. After a successful download, the next
+download starts with the same account. Use **Use Another Steam Account**
+in the Download menu to change it.
 The detailed console output is available under **SteamCMD Log**.
 The viewer keeps these downloads in its own data directory and offers
 **Set as Wallpaper** when it finds the downloaded video.

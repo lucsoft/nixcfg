@@ -21,6 +21,7 @@ const SORTS = [
     { id: 'toprated', sort: 'toprated', label: 'Top Rated' },
 ];
 const STEAMCMD = GLib.getenv('WPEBG_STEAMCMD');
+const STEAM_ACCOUNT = /^[A-Za-z0-9_]{3,64}$/;
 const app = new Adw.Application({ application_id: 'de.lucsoft.wpebg.Workshop' });
 
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
@@ -622,7 +623,18 @@ class WorkshopWindow {
         const steam = new Gtk.Button({ label: 'Steam Workshop' });
         steam.connect('clicked', () => this.openInSteam(id));
         actions.append(steam);
-        const download = new Gtk.Button({ label: 'Download' });
+        const accountKnown = STEAM_ACCOUNT.test(this.settings.get_string('workshop-steam-account'));
+        const download = accountKnown ? new Adw.SplitButton({ label: 'Download' }) : new Gtk.Button({ label: 'Download' });
+        if (accountKnown) {
+            const menu = new Gio.Menu();
+            menu.append('Use Another Steam Account', 'download.change-account');
+            const actions = new Gio.SimpleActionGroup();
+            const changeAccount = new Gio.SimpleAction({ name: 'change-account' });
+            changeAccount.connect('activate', () => this.download(item, { changeAccount: true }));
+            actions.add_action(changeAccount);
+            download.insert_action_group('download', actions);
+            download.menu_model = menu;
+        }
         download.add_css_class('suggested-action');
         download.connect('clicked', () => this.download(item));
         actions.append(download);
@@ -730,7 +742,7 @@ class WorkshopWindow {
         video.media_stream = stream;
     }
 
-    download(item) {
+    download(item, { changeAccount = false } = {}) {
         const dialog = new Adw.Dialog({ title: 'Download Wallpaper', content_width: 540 });
         const toolbar = new Adw.ToolbarView();
         toolbar.add_top_bar(new Adw.HeaderBar());
@@ -741,9 +753,8 @@ class WorkshopWindow {
             margin_top: 12, margin_bottom: 16, margin_start: 16, margin_end: 16,
         });
         toolbar.set_content(form);
-        const account = new Adw.EntryRow({
-            title: 'Steam account name', text: this.settings.get_string('workshop-steam-account'),
-        });
+        const savedAccount = this.settings.get_string('workshop-steam-account');
+        const account = new Adw.EntryRow({ title: 'Steam account name', text: savedAccount });
         const group = new Adw.PreferencesGroup({
             description: 'Use the Steam account that owns Wallpaper Engine.',
         });
@@ -752,16 +763,21 @@ class WorkshopWindow {
         const start = new Gtk.Button({ label: 'Start Download', halign: Gtk.Align.END });
         start.add_css_class('suggested-action');
         form.append(start);
-        const validAccount = () => /^[A-Za-z0-9_]{3,64}$/.test(account.text);
+        const validAccount = () => STEAM_ACCOUNT.test(account.text);
         const sync = () => { start.sensitive = validAccount(); };
         account.connect('changed', sync);
         sync();
-        start.connect('clicked', () => this.runDownload(item, account.text, dialog, toolbar, form));
+        const begin = () => this.runDownload(item, account.text, dialog, toolbar, form);
+        start.connect('clicked', begin);
         account.connect('entry-activated', () => {
             if (validAccount())
                 start.emit('clicked');
         });
         dialog.present(this.window);
+        if (!changeAccount && validAccount())
+            begin();
+        else
+            account.grab_focus();
     }
 
     runDownload(item, account, dialog, toolbar, form) {
