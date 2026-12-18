@@ -137,6 +137,7 @@ class WorkshopWindow {
             content: this.stack, min_sidebar_width: 270, max_sidebar_width: 330,
             sidebar_width_fraction: 0.33, sidebar_position: Gtk.PackType.END, show_sidebar: false,
         });
+        this.filterSplit.add_css_class('workshop-split');
         this.filterSplit.bind_property('show-sidebar', this.filterMenu, 'active',
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE);
         toolbar.set_content(this.filterSplit);
@@ -302,7 +303,7 @@ class WorkshopWindow {
             return;
 
         const sidebar = new Adw.ToolbarView();
-        sidebar.top_bar_style = Adw.ToolbarStyle.RAISED;
+        sidebar.add_css_class('workshop-filters');
         this.filterSplit.sidebar = sidebar;
 
         const reset = new Gtk.Button({ label: 'Reset' });
@@ -976,6 +977,17 @@ class WorkshopWindow {
 app.connect('startup', () => {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
+        .workshop-split {
+            --sidebar-bg-color: var(--window-bg-color);
+            --sidebar-fg-color: var(--window-fg-color);
+            --sidebar-backdrop-color: var(--window-bg-color);
+        }
+        .workshop-filters {
+            background-color: var(--window-bg-color);
+        }
+        .workshop-filters headerbar {
+            background: transparent;
+        }
         button.workshop-card {
             padding: 0;
             background: var(--card-bg-color);
