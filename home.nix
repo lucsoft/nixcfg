@@ -288,6 +288,10 @@ in
     entries = [ "${pkgs.netbird-ui}/share/applications/netbird.desktop" ];
   };
 
+  # The tray writes its own autostart entry at every start, as a plain file,
+  # which Home Manager would refuse to replace.
+  xdg.configFile.autostart.force = true;
+
 
   # The OpenRouter key stays in the GNOME keyring, not in this public repo;
   # pi asks for it on every request. Store it once with
@@ -432,9 +436,12 @@ in
   # library beside the binary registers nothing — tried, measured. What the
   # browser does read at startup is the hint file its component updater would
   # have written, naming the directory the CDM sits in. That updater never
-  # runs here, so the file is ours to write.
-  home.file.".config/ardia/WidevineCdm/latest-component-updated-widevine-cdm".text =
-    widevineHint;
+  # runs here, so the file is ours to write. Ardia rewrites it as a plain file
+  # at start, which Home Manager refuses to clobber, hence `force`.
+  home.file.".config/ardia/WidevineCdm/latest-component-updated-widevine-cdm" = {
+    text = widevineHint;
+    force = true;
+  };
 
   # The multiplexer. Its server is a user service, not the system-wide one
   # the NixOS module runs under a `rex` account, so every session belongs to
