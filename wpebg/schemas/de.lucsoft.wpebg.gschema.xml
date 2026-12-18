@@ -20,5 +20,10 @@
       </description>
     </key>
 
+    <key name="workshop-tags" type="(asas)">
+      <default>([], [])</default>
+      <summary>Workshop tags to include and exclude</summary>
+    </key>
+
   </schema>
 </schemalist>

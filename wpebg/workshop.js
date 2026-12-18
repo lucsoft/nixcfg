@@ -7,6 +7,8 @@ import GLib from 'gi://GLib';
 
 export const APP_ID = '431960';
 
+export const steamCmdDirectory = GLib.build_filenamev([GLib.get_user_data_dir(), 'wpebg', 'steamcmd']);
+
 function readText(path) {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
@@ -46,7 +48,8 @@ function steamLibraries() {
 // Subscribed Workshop items, plus the projects Wallpaper Engine itself ships
 // and the ones made in its editor, if the app is installed.
 export function itemDirectories({ workshopOnly = false } = {}) {
-    const parents = [];
+    const parents = [steamCmdDirectory, GLib.build_filenamev([steamCmdDirectory, 'home', 'Steam'])]
+        .map(root => GLib.build_filenamev([root, 'steamapps', 'workshop', 'content', APP_ID]));
     for (const library of steamLibraries()) {
         parents.push(GLib.build_filenamev([library, 'steamapps', 'workshop', 'content', APP_ID]));
         if (!workshopOnly) {

@@ -17,12 +17,20 @@ Open **Wallpaper Workshop** from the app launcher or from the extension
 preferences. The native Adwaita viewer shows public video wallpapers in a
 scrolling mosaic with search, sorting and filters supplied by Steam. Use
 **Include** and **Exclude** to specify which tags should appear in results.
+Applied filters are saved for the next launch.
 Browsing requires an internet connection.
 
-Select a wallpaper to see its preview and details. Use **View on Steam
-Workshop** there to subscribe. After Steam finishes downloading, return
-to the viewer or use **Refresh downloaded wallpapers** in the header.
-**Set as Wallpaper** in the details applies the downloaded video.
+Select a wallpaper to see its uncropped image and details. **Preview** plays
+the downloaded video, or opens the media provided by Steam for that listing.
+On x86-64,
+**Download** runs Valve's SteamCMD inside the viewer. Use the Steam account
+that owns Wallpaper Engine and follow any sign-in prompts from SteamCMD.
+The viewer keeps these downloads in its own data directory and offers
+**Set as Wallpaper** when it finds the downloaded video.
+
+**Steam Workshop** opens the Steam page if you prefer to subscribe there.
+After a Steam client download, return to the viewer or use **Refresh
+downloaded wallpapers** in the header.
 
 Workshop items need a Steam account that owns Wallpaper Engine; Steam itself
 downloads them into

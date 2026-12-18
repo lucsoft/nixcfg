@@ -12,6 +12,9 @@
 , glib-networking
 , wrapGAppsHook4
 , makeWrapper
+, steamcmd
+, vte-gtk4
+, gst_all_1
 }:
 
 let
@@ -20,6 +23,10 @@ let
   # The player and the effect, in C, reached from extension.js as
   # `gi://WpeBg`. Passthru so home.nix can put it on GI_TYPELIB_PATH.
   girLib = callPackage ./lib { };
+  downloadClient = steamcmd.override { steamRoot = "$WPEBG_STEAMCMD_ROOT"; };
+  previewPlugins = with gst_all_1; [
+    gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
+  ];
 in
 
 stdenvNoCC.mkDerivation {
@@ -31,7 +38,7 @@ stdenvNoCC.mkDerivation {
   # glib for glib-compile-schemas; the compiled schema has to sit next to
   # extension.js.
   nativeBuildInputs = [ glib gobject-introspection wrapGAppsHook4 makeWrapper ];
-  buildInputs = [ gtk4 libadwaita libsoup_3 glib-networking ];
+  buildInputs = [ gtk4 libadwaita libsoup_3 glib-networking vte-gtk4 ];
   dontWrapGApps = true;
 
   installPhase = ''
@@ -52,6 +59,8 @@ stdenvNoCC.mkDerivation {
   preFixup = ''
     makeWrapper ${lib.getExe gjs} "$out/bin/wpebg-workshop" \
       "''${gappsWrapperArgs[@]}" \
+      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
+      ${lib.optionalString stdenvNoCC.hostPlatform.isx86_64 "--set WPEBG_STEAMCMD ${lib.getExe downloadClient}"} \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/workshop-store.js"
     substituteInPlace "$out/share/applications/de.lucsoft.wpebg.Workshop.desktop" \
       --replace-fail "Exec=wpebg-workshop" "Exec=$out/bin/wpebg-workshop"
