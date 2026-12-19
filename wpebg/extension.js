@@ -11,27 +11,15 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { DesktopWindows } from './desktop-window.js';
-import { PREVIEW_BUS, PREVIEW_SECONDS, isPlayable, readProject, wallpaperEngineAssets } from './workshop.js';
+import { isPlayable, readProject, wallpaperEngineAssets } from './workshop.js';
 
 const EFFECT_NAME = 'wpebg';
-const PREVIEW_XML = `<node>
-    <interface name="${PREVIEW_BUS.interface}">
-        <method name="Start">
-            <arg type="s" direction="in" name="directory"/>
-        </method>
-        <method name="Stop"/>
-    </interface>
-</node>`;
-
 export default class WpeBgExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._actors = new Map();
         this._source = null;
         this._desktop = null;
-        this._preview = null;
-        this._previewTimeout = 0;
-        this._previewWatch = 0;
 
         const context = global.stage.context.get_backend().get_cogl_context();
         this._player = WpeBg.Player.new(context);
@@ -39,9 +27,7 @@ export default class WpeBgExtension extends Extension {
         this._errorIds = [this._player, this._stream].map(source =>
             source.connect('error', (_s, message) => {
                 console.error(`wpebg: ${this._project?.title ?? '?'} — ${message}`);
-                if (this._clearPreview())
-                    this._load();
-                else if (source === this._stream)
+                if (source === this._stream)
                     this._detachAll();
             }));
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
@@ -50,10 +36,7 @@ export default class WpeBgExtension extends Extension {
         });
 
         this._settingsIds = [
-            this._settings.connect('changed::item', () => {
-                this._clearPreview();
-                this._load();
-            }),
+            this._settings.connect('changed::item', () => this._load()),
             this._settings.connect('changed::pause-fullscreen', () => this._updatePaused()),
         ];
 
@@ -74,46 +57,10 @@ export default class WpeBgExtension extends Extension {
         Background.BackgroundManager.prototype._createBackgroundActor =
             this._patchedCreateActor;
 
-        this._previewBus = Gio.DBusExportedObject.wrapJSObject(PREVIEW_XML, {
-            StartAsync: ([dir], invocation) => {
-                const project = GLib.path_is_absolute(dir) ? readProject(dir) : null;
-                if (!isPlayable(project)) {
-                    invocation.return_dbus_error(`${PREVIEW_BUS.interface}.InvalidWallpaper`,
-                        'The wallpaper cannot be shown');
-                    return;
-                }
-
-                this._clearPreview();
-                const owner = invocation.get_sender();
-                this._preview = { owner, project };
-                this._previewWatch = Gio.bus_watch_name_on_connection(invocation.get_connection(), owner,
-                    Gio.BusNameWatcherFlags.NONE, null, () => {
-                        if (this._preview?.owner === owner && this._clearPreview())
-                            this._load();
-                    });
-                this._previewTimeout = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, PREVIEW_SECONDS, () => {
-                    this._previewTimeout = 0;
-                    if (this._clearPreview())
-                        this._load();
-                    return GLib.SOURCE_REMOVE;
-                });
-                this._load();
-                invocation.return_value(null);
-            },
-            StopAsync: (_params, invocation) => {
-                if (this._preview?.owner === invocation.get_sender() && this._clearPreview())
-                    this._load();
-                invocation.return_value(null);
-            },
-        });
-        this._previewBus.export(Gio.DBus.session, PREVIEW_BUS.path);
         this._load();
     }
 
     disable() {
-        this._previewBus.unexport();
-        this._previewBus = null;
-        this._clearPreview();
         this._stopDesktop();
 
         if (Background.BackgroundManager.prototype._createBackgroundActor ===
@@ -145,24 +92,9 @@ export default class WpeBgExtension extends Extension {
 
     // ---- the chosen item ---------------------------------------------------
 
-    _clearPreview() {
-        if (!this._preview)
-            return false;
-        this._preview = null;
-        if (this._previewTimeout) {
-            GLib.Source.remove(this._previewTimeout);
-            this._previewTimeout = 0;
-        }
-        if (this._previewWatch) {
-            Gio.bus_unwatch_name(this._previewWatch);
-            this._previewWatch = 0;
-        }
-        return true;
-    }
-
     _load() {
-        const dir = this._preview?.project.dir ?? this._settings.get_string('item');
-        const project = this._preview?.project ?? (dir ? readProject(dir) : null);
+        const dir = this._settings.get_string('item');
+        const project = dir ? readProject(dir) : null;
 
         if (dir && !project)
             console.error(`wpebg: ${dir} has no readable project.json`);
@@ -234,8 +166,6 @@ export default class WpeBgExtension extends Extension {
         this._desktop = new DesktopWindows(argv, message => {
             console.error(`wpebg: ${project.title} — ${message}`);
             this._stopDesktop();
-            if (this._clearPreview())
-                this._load();
         });
         this._forEachBackground(a => this._desktop.attach(a));
         this._updatePaused();

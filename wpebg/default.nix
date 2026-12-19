@@ -25,7 +25,8 @@ let
   uuid = "wpebg@lucsoft.de";
 
   # The player and the effect, in C, reached from extension.js as
-  # `gi://WpeBg`. Passthru so home.nix can put it on GI_TYPELIB_PATH.
+  # `gi://WpeBg`, and the viewer's scene preview as `gi://WpeBgGtk`.
+  # Passthru so home.nix can put it on the Shell's GI_TYPELIB_PATH.
   girLib = callPackage ./lib { };
   sceneRenderer = callPackage ./skwd-paper.nix { inherit skwdPin; };
   steamcmdRooted = steamcmd.override { steamRoot = "$WPEBG_STEAMCMD_ROOT"; };
@@ -59,7 +60,7 @@ stdenvNoCC.mkDerivation {
     dir=$out/share/gnome-shell/extensions/${uuid}
 
     install -Dm644 metadata.json extension.js prefs.js workshop.js workshop-store.js steam-progress.js \
-      desktop-window.js web.js -t $dir
+      desktop-window.js web.js web-view.js -t $dir
     install -Dm644 de.lucsoft.wpebg.Workshop.desktop -t $out/share/applications
 
     install -Dm644 schemas/de.lucsoft.wpebg.gschema.xml \
@@ -72,6 +73,7 @@ stdenvNoCC.mkDerivation {
   preFixup = ''
     makeWrapper ${lib.getExe gjs} "$out/bin/wpebg-workshop" \
       "''${gappsWrapperArgs[@]}" \
+      --prefix GI_TYPELIB_PATH : "${girLib}/lib/girepository-1.0" \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" previewPlugins}" \
       ${lib.optionalString stdenvNoCC.hostPlatform.isx86_64 "--set WPEBG_STEAMCMD ${downloadClient}"} \
       --add-flags "-m $out/share/gnome-shell/extensions/${uuid}/workshop-store.js"

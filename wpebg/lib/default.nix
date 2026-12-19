@@ -1,6 +1,7 @@
 # The native half of wpebg: a GStreamer player, a stream of GPU frames from
 # the scene renderer, and the ClutterEffect that draws either, reached from
-# the extension as `gi://WpeBg`. Called from
+# the extension as `gi://WpeBg`; and the same frames as a GdkPaintable for
+# the Workshop viewer's preview, `gi://WpeBgGtk`. Called from
 # ../default.nix, which carries it through as passthru.girLib.
 #
 # Native because a frame is several megabytes, and that is not something to
@@ -22,6 +23,8 @@
 , harfbuzz
 , lcms2
 , libGL
+, gtk4
+, libepoxy
 , libxkbcommon
 , pango
 , wayland
@@ -70,6 +73,8 @@ stdenv.mkDerivation {
     harfbuzz
     lcms2
     libGL
+    gtk4
+    libepoxy
     libxkbcommon
     pango
     wayland
@@ -86,7 +91,7 @@ stdenv.mkDerivation {
   env.NIX_LDFLAGS = "-rpath ${mutter}/lib/mutter-51";
 
   meta = {
-    description = "WpeBg.Player, WpeBg.Stream and WpeBg.Effect, wpebg's native half";
+    description = "WpeBg for the Shell and WpeBgGtk for the Workshop viewer, wpebg's native half";
     platforms = lib.platforms.linux;
   };
 }

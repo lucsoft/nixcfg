@@ -1,6 +1,7 @@
 lib_sources = [
   'wpebg-source.c',
   'wpebg-player.c',
+  'wpebg-skwd.c',
   'wpebg-stream.c',
   'wpebg-effect.c',
 ]
@@ -41,4 +42,38 @@ wpebg_gir = gnome.generate_gir(
   install_dir_gir: get_option('datadir') / 'gir-1.0',
   install_dir_typelib: get_option('libdir') / 'girepository-1.0',
   fatal_warnings: false,
+)
+
+# The Workshop viewer's half: a GTK process, so none of Mutter.
+gtk_sources = [
+  'wpebg-skwd.c',
+  'wpebg-gtk-scene.c',
+]
+
+gtk_headers = [
+  'wpebg-gtk-scene.h',
+]
+
+wpebg_gtk_lib = shared_library(
+  'wpebg-gtk-' + api_version,
+  gtk_sources + gtk_headers + ['wpebg-skwd.h'],
+  dependencies: gtk_deps,
+  version: meson.project_version(),
+  soversion: '0',
+  install: true,
+  install_dir: get_option('libdir'),
+)
+
+gnome.generate_gir(
+  wpebg_gtk_lib,
+  sources: ['wpebg-gtk-scene.c'] + gtk_headers,
+  nsversion: api_version,
+  namespace: 'WpeBgGtk',
+  symbol_prefix: 'wpebg_gtk',
+  identifier_prefix: 'WpeBgGtk',
+  includes: ['Gtk-4.0'],
+  dependencies: gtk_deps,
+  install: true,
+  install_dir_gir: get_option('datadir') / 'gir-1.0',
+  install_dir_typelib: get_option('libdir') / 'girepository-1.0',
 )

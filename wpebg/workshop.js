@@ -7,13 +7,6 @@ import GLib from 'gi://GLib';
 
 export const APP_ID = '431960';
 
-export const PREVIEW_SECONDS = 15;
-export const PREVIEW_BUS = {
-    name: 'org.gnome.Shell',
-    path: '/de/lucsoft/wpebg/Preview',
-    interface: 'de.lucsoft.wpebg.Preview',
-};
-
 export const steamCmdDirectory = GLib.build_filenamev([GLib.get_user_data_dir(), 'wpebg', 'steamcmd']);
 
 function readText(path) {

@@ -1,11 +1,5 @@
-/* Runs skwd-paper's Plasma presenter and draws its frames.
- *
- * skwd-paper renders into three slots of Vulkan memory and passes each one
- * once, with a semaphore, over a SOCK_SEQPACKET socket on the child's fd 3.
- * Packets are 32 bytes: "SKDG", a kind, a slot, a little-endian epoch, then
- * the kind's fields. A published slot stays the renderer's to avoid until
- * it is acknowledged, and it is acknowledged only once a fence says the
- * GPU has stopped reading it.
+/* Runs skwd-paper's Plasma presenter (wpebg-skwd.c) and draws its frames.
+ * A slot is released only once a fence says the GPU has stopped reading it.
  *
  * Cogl cannot take GL textures from outside, so each slot's memory becomes
  * a GL texture (EXT_memory_object_fd) and that texture an EGLImage, which
@@ -23,13 +17,10 @@
 #include <GL/glext.h>
 
 #include "wpebg-stream.h"
+#include "wpebg-skwd.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
-#include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 /* glext.h has no pointer types for GL 1.x. */
@@ -41,22 +32,9 @@ typedef void (*PFNGLBINDTEXTUREPROC) (GLenum target, GLuint texture);
 typedef void (*PFNGLTEXPARAMETERIPROC) (GLenum target, GLenum pname, GLint param);
 typedef void (*PFNGLFLUSHPROC) (void);
 
-#define SLOTS 3
-#define PACKET 32
+#define SLOTS WPEBG_SKWD_SLOTS
 #define DRM_FORMAT_XRGB8888 0x34325258
 #define DRM_FORMAT_MOD_INVALID G_GUINT64_CONSTANT (0x00ffffffffffffff)
-
-enum
-{
-  KIND_SLOT_DMABUF = 1,
-  KIND_FRAME = 2,
-  KIND_RELEASE = 3,
-  KIND_SLOT_MEMORY = 4,
-  KIND_SEMAPHORE = 5,
-  KIND_READY = 6,
-  KIND_EPOCH = 7,
-  KIND_EPOCH_SEEN = 8,
-};
 
 /* XRGB in memory reads as BGRA through an RGBA8 view; dma-buf imports know
  * their format and need no swap. */
@@ -123,15 +101,8 @@ struct _WpeBgStream
   CoglPipeline *pipeline;
   int           swap_location;
 
-  GSubprocess  *process;
-  GOutputStream *control;
-  GCancellable *cancellable;
-  GString      *errors;
+  WpeBgSkwd    *skwd;
   gboolean      playing;
-
-  int           socket;
-  guint         socket_id;
-  guint16       epoch;
 
   Slot          slots[SLOTS];
   int           pending[SLOTS];
@@ -354,19 +325,7 @@ import (WpeBgStream *self,
   return TRUE;
 }
 
-/* ---- the socket ------------------------------------------------------- */
-
-static void
-send_packet (WpeBgStream *self,
-             guint8       kind,
-             guint8       slot)
-{
-  guint8 packet[PACKET] = { 'S', 'K', 'D', 'G', kind, slot,
-                            self->epoch & 0xff, self->epoch >> 8 };
-
-  if (self->socket >= 0)
-    send (self->socket, packet, sizeof packet, MSG_NOSIGNAL | MSG_DONTWAIT);
-}
+/* ---- the renderer ----------------------------------------------------- */
 
 static gboolean check_retired (WpeBgStream *self);
 
@@ -391,7 +350,7 @@ on_retire_timeout (gpointer data)
   return G_SOURCE_REMOVE;
 }
 
-/* Acknowledges every slot the GPU is done reading. Returns whether one is
+/* Releases every slot the GPU is done reading. Returns whether one is
  * still being read. */
 static gboolean
 check_retired (WpeBgStream *self)
@@ -411,7 +370,7 @@ check_retired (WpeBgStream *self)
         {
           gl.deleteSync (slot->retire);
           slot->retire = NULL;
-          send_packet (self, KIND_RELEASE, i);
+          wpebg_skwd_release (self->skwd, i);
         }
       else
         {
@@ -432,61 +391,42 @@ retire (WpeBgStream *self,
     slot->retire = gl.fenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 }
 
-static guint32
-read32 (const guint8 *bytes)
-{
-  return bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (guint32) bytes[3] << 24;
-}
-
 static void
-handle_packet (WpeBgStream  *self,
-               const guint8 *packet,
-               int          *fd)
+on_packet (gpointer       data,
+           guint8         kind,
+           guint8         index,
+           WpeBgSkwdSlot *info,
+           int           *fd)
 {
-  guint8 kind = packet[4];
-  guint8 index = packet[5];
-  guint16 epoch = packet[6] | packet[7] << 8;
-  Slot *slot;
-
-  if (kind == KIND_EPOCH)
-    {
-      clear_slots (self);
-      self->epoch = epoch;
-      send_packet (self, KIND_EPOCH_SEEN, 0);
-      return;
-    }
-
-  if (epoch != self->epoch || kind == KIND_READY || index >= SLOTS)
-    return;
-
-  slot = &self->slots[index];
+  WpeBgStream *self = data;
+  Slot *slot = &self->slots[index];
 
   switch (kind)
     {
-    case KIND_SLOT_DMABUF:
-    case KIND_SLOT_MEMORY:
-      if (*fd < 0)
-        return;
+    case WPEBG_SKWD_EPOCH:
+      clear_slots (self);
+      break;
+
+    case WPEBG_SKWD_SLOT_DMABUF:
+    case WPEBG_SKWD_SLOT_MEMORY:
       if (index == self->current)
         self->current = -1;
       clear_slot (self, slot);
       slot->fd = g_steal_fd (fd);
-      slot->width = read32 (packet + 8);
-      slot->height = read32 (packet + 12);
-      slot->stride = read32 (packet + 16);
-      slot->offset = read32 (packet + 20);
-      slot->extra = read32 (packet + 24) | (guint64) read32 (packet + 28) << 32;
-      slot->memory_object = kind == KIND_SLOT_MEMORY;
+      slot->width = info->width;
+      slot->height = info->height;
+      slot->stride = info->stride;
+      slot->offset = info->offset;
+      slot->extra = info->extra;
+      slot->memory_object = kind == WPEBG_SKWD_SLOT_MEMORY;
       break;
 
-    case KIND_SEMAPHORE:
-      if (*fd < 0)
-        return;
+    case WPEBG_SKWD_SEMAPHORE:
       g_clear_fd (&slot->semaphore_fd, NULL);
       slot->semaphore_fd = g_steal_fd (fd);
       break;
 
-    case KIND_FRAME:
+    case WPEBG_SKWD_FRAME:
       for (int i = 0; i < self->n_pending; i++)
         if (self->pending[i] == index)
           {
@@ -502,117 +442,11 @@ handle_packet (WpeBgStream  *self,
     }
 }
 
-static gboolean
-on_socket (int          socket,
-           GIOCondition condition G_GNUC_UNUSED,
-           gpointer     data)
-{
-  WpeBgStream *self = data;
-
-  for (int batch = 0; batch < 32 && self->socket == socket; batch++)
-    {
-      guint8 packet[PACKET];
-      union {
-        char buffer[CMSG_SPACE (4 * sizeof (int))];
-        struct cmsghdr align;
-      } control;
-      struct iovec iov = { packet, sizeof packet };
-      struct msghdr message = {
-        .msg_iov = &iov,
-        .msg_iovlen = 1,
-        .msg_control = control.buffer,
-        .msg_controllen = sizeof control.buffer,
-      };
-      ssize_t length;
-      int fd = -1;
-
-      length = recvmsg (socket, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-      if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-        return G_SOURCE_CONTINUE;
-
-      for (struct cmsghdr *header = CMSG_FIRSTHDR (&message); header != NULL;
-           header = CMSG_NXTHDR (&message, header))
-        {
-          if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS)
-            continue;
-          for (size_t i = 0; i < (header->cmsg_len - CMSG_LEN (0)) / sizeof (int); i++)
-            {
-              int received;
-
-              memcpy (&received, CMSG_DATA (header) + i * sizeof (int), sizeof received);
-              if (fd < 0)
-                fd = received;
-              else
-                close (received);
-            }
-        }
-
-      if (length <= 0)
-        {
-          g_clear_fd (&fd, NULL);
-          self->socket_id = 0;
-          return G_SOURCE_REMOVE; /* the exit handler reports why */
-        }
-
-      if (length == PACKET && memcmp (packet, "SKDG", 4) == 0 &&
-          !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
-        handle_packet (self, packet, &fd);
-
-      g_clear_fd (&fd, NULL);
-    }
-
-  return G_SOURCE_CONTINUE;
-}
-
-/* ---- the process ------------------------------------------------------ */
-
 static void
-read_errors (GObject      *source,
-             GAsyncResult *result,
-             gpointer      data)
+on_renderer_exit (gpointer    data,
+                  const char *message)
 {
-  g_autoptr (WpeBgStream) self = data;
-  g_autofree char *line = NULL;
-
-  line = g_data_input_stream_read_line_finish_utf8 (G_DATA_INPUT_STREAM (source),
-                                                    result, NULL, NULL);
-  if (line == NULL)
-    return;
-
-  /* The last line that says what went wrong, for the error signal. */
-  if (strstr (line, "ERROR") != NULL || strstr (line, "error") != NULL)
-    g_string_assign (self->errors, g_strstrip (line));
-
-  g_data_input_stream_read_line_async (G_DATA_INPUT_STREAM (source), G_PRIORITY_LOW,
-                                       self->cancellable, read_errors,
-                                       g_object_ref (self));
-}
-
-static void
-on_renderer_exit (GObject      *source,
-         GAsyncResult *result,
-         gpointer      data)
-{
-  g_autoptr (WpeBgStream) self = data;
-  g_autofree char *message = NULL;
-
-  if (!g_subprocess_wait_finish (G_SUBPROCESS (source), result, NULL) ||
-      self->process != G_SUBPROCESS (source))
-    return;
-
-  message = g_strdup_printf ("the renderer exited%s%s",
-                             self->errors->len > 0 ? ": " : "", self->errors->str);
-  fail (self, message);
-}
-
-static void
-send_pause (WpeBgStream *self)
-{
-  const char *line = self->playing ? "{\"to\":\"\",\"pause\":false}\n"
-                                   : "{\"to\":\"\",\"pause\":true}\n";
-
-  if (self->control != NULL)
-    g_output_stream_write_all (self->control, line, strlen (line), NULL, NULL, NULL);
+  fail (data, message);
 }
 
 static void
@@ -625,56 +459,15 @@ fail (WpeBgStream *self,
   g_signal_emit (self, signals[SIGNAL_ERROR], 0, copy);
 }
 
-static char *
-hex (const guint8 *bytes)
-{
-  GString *string = g_string_sized_new (GL_UUID_SIZE_EXT * 2);
-
-  for (int i = 0; i < GL_UUID_SIZE_EXT; i++)
-    g_string_append_printf (string, "%02x", bytes[i]);
-
-  return g_string_free (string, FALSE);
-}
-
-/* The renderer picks a GPU of its own (the low-power one, given the
- * choice), and memory from another GPU than the Shell's cannot be
- * imported. Its Plasma presenter takes the device to use from these. */
-static void
-set_device (GSubprocessLauncher *launcher)
-{
-  guint8 device[GL_UUID_SIZE_EXT] = { 0 };
-  guint8 driver[GL_UUID_SIZE_EXT] = { 0 };
-  g_autofree char *device_hex = NULL;
-  g_autofree char *driver_hex = NULL;
-
-  if (eglGetCurrentContext () == EGL_NO_CONTEXT)
-    {
-      g_warning ("wpebg: no GL context to name the GPU; the renderer picks one itself");
-      return;
-    }
-
-  while (gl.getError () != GL_NO_ERROR)
-    ;
-  gl.getUnsignedBytei_v (GL_DEVICE_UUID_EXT, 0, device);
-  gl.getUnsignedBytev (GL_DRIVER_UUID_EXT, driver);
-  if (gl.getError () != GL_NO_ERROR)
-    return;
-
-  device_hex = hex (device);
-  driver_hex = hex (driver);
-  g_subprocess_launcher_setenv (launcher, "SKWD_PAPER_PLASMA_DEVICE_UUID", device_hex, TRUE);
-  g_subprocess_launcher_setenv (launcher, "SKWD_PAPER_PLASMA_DRIVER_UUID", driver_hex, TRUE);
-}
-
 gboolean
 wpebg_stream_start (WpeBgStream        *self,
                     const char * const *argv,
                     const char * const *environment,
                     GError            **error)
 {
-  g_autoptr (GSubprocessLauncher) launcher = NULL;
-  g_autoptr (GDataInputStream) errors = NULL;
-  int sockets[2];
+  guint8 device[GL_UUID_SIZE_EXT] = { 0 };
+  guint8 driver[GL_UUID_SIZE_EXT] = { 0 };
+  gboolean named = FALSE;
 
   g_return_val_if_fail (WPEBG_IS_STREAM (self), FALSE);
   g_return_val_if_fail (argv != NULL && argv[0] != NULL, FALSE);
@@ -688,52 +481,21 @@ wpebg_stream_start (WpeBgStream        *self,
       return FALSE;
     }
 
-  if (socketpair (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) != 0)
+  if (eglGetCurrentContext () != EGL_NO_CONTEXT)
     {
-      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
-                   "cannot create the frame socket: %s", g_strerror (errno));
-      return FALSE;
+      while (gl.getError () != GL_NO_ERROR)
+        ;
+      gl.getUnsignedBytei_v (GL_DEVICE_UUID_EXT, 0, device);
+      gl.getUnsignedBytev (GL_DRIVER_UUID_EXT, driver);
+      named = gl.getError () == GL_NO_ERROR;
     }
+  if (!named)
+    g_warning ("wpebg: no GL context to name the GPU; the renderer picks one itself");
 
-  launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDIN_PIPE |
-                                        G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                        G_SUBPROCESS_FLAGS_STDERR_PIPE);
-  for (const char * const *entry = environment; entry != NULL && *entry != NULL; entry++)
-    {
-      g_auto (GStrv) pair = g_strsplit (*entry, "=", 2);
-
-      if (pair[0] != NULL && pair[1] != NULL)
-        g_subprocess_launcher_setenv (launcher, pair[0], pair[1], TRUE);
-    }
-  g_subprocess_launcher_setenv (launcher, "SKWD_PAPER_PLASMA_GPU_STREAM", "1", TRUE);
-  set_device (launcher);
-  g_subprocess_launcher_take_fd (launcher, sockets[1], 3);
-
-  self->process = g_subprocess_launcher_spawnv (launcher, argv, error);
-  if (self->process == NULL)
-    {
-      close (sockets[0]);
-      return FALSE;
-    }
-
-  self->socket = sockets[0];
-  self->socket_id = g_unix_fd_add (self->socket, G_IO_IN | G_IO_HUP | G_IO_ERR,
-                                   on_socket, self);
-  self->epoch = 0;
-  self->cancellable = g_cancellable_new ();
-  self->control = g_object_ref (g_subprocess_get_stdin_pipe (self->process));
-  g_string_truncate (self->errors, 0);
-
-  errors = g_data_input_stream_new (g_subprocess_get_stderr_pipe (self->process));
-  g_data_input_stream_read_line_async (errors, G_PRIORITY_LOW, self->cancellable,
-                                       read_errors, g_object_ref (self));
-  g_subprocess_wait_async (self->process, self->cancellable, on_renderer_exit,
-                           g_object_ref (self));
-
-  if (!self->playing)
-    send_pause (self);
-
-  return TRUE;
+  self->skwd = wpebg_skwd_start (argv, environment,
+                                 named ? device : NULL, named ? driver : NULL,
+                                 self->playing, on_packet, on_renderer_exit, self, error);
+  return self->skwd != NULL;
 }
 
 void
@@ -741,19 +503,7 @@ wpebg_stream_stop (WpeBgStream *self)
 {
   g_return_if_fail (WPEBG_IS_STREAM (self));
 
-  g_cancellable_cancel (self->cancellable);
-  g_clear_object (&self->cancellable);
-  g_clear_object (&self->control);
-
-  if (self->process != NULL)
-    {
-      g_subprocess_force_exit (self->process);
-      g_clear_object (&self->process);
-    }
-
-  g_clear_handle_id (&self->socket_id, g_source_remove);
-  g_clear_fd (&self->socket, NULL);
-
+  g_clear_pointer (&self->skwd, wpebg_skwd_stop);
   clear_slots (self);
 }
 
@@ -768,7 +518,8 @@ wpebg_stream_set_playing (WpeBgStream *self,
     return;
 
   self->playing = playing;
-  send_pause (self);
+  if (self->skwd != NULL)
+    wpebg_skwd_set_playing (self->skwd, playing);
 }
 
 static gboolean
@@ -883,22 +634,11 @@ wpebg_stream_dispose (GObject *object)
 }
 
 static void
-wpebg_stream_finalize (GObject *object)
-{
-  WpeBgStream *self = WPEBG_STREAM (object);
-
-  g_string_free (self->errors, TRUE);
-
-  G_OBJECT_CLASS (wpebg_stream_parent_class)->finalize (object);
-}
-
-static void
 wpebg_stream_class_init (WpeBgStreamClass *klass)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
   object_class->dispose = wpebg_stream_dispose;
-  object_class->finalize = wpebg_stream_finalize;
 
   /**
    * WpeBgStream::frame:
@@ -931,11 +671,9 @@ wpebg_stream_class_init (WpeBgStreamClass *klass)
 static void
 wpebg_stream_init (WpeBgStream *self)
 {
-  self->socket = -1;
   self->current = -1;
   self->playing = TRUE;
   self->aspect = 16.0f / 9.0f;
-  self->errors = g_string_new (NULL);
   self->display = EGL_NO_DISPLAY;
   self->egl_context = EGL_NO_CONTEXT;
 

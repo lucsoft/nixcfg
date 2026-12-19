@@ -26,7 +26,7 @@ Both draw through that effect (`lib/`, `gi://WpeBg`):
   (`EXT_memory_object_fd`, then an EGLImage that Cogl can wrap) and
   releases a slot once a fence says the GPU is done reading it. No frame is
   copied. The protocol is internal to skwd-paper, so a release that moves
-  the pin can break it; `lib/src/wpebg-stream.c` describes what it expects.
+  the pin can break it; `lib/src/wpebg-skwd.c` describes what it expects.
 
   Scenes draw with shaders and materials from Wallpaper Engine's own
   `assets`, so the first scene download in the viewer also installs
@@ -78,10 +78,15 @@ Trending covers the past 30 days by default, with 7 days and 1 year
 available in the sort menu. The viewer remembers applied filters and sorting.
 Browsing requires an internet connection.
 
-Select a wallpaper to see its uncropped image and details. **Preview** appears
-for downloaded videos and listings with animated or video previews on Steam.
-For a downloaded wallpaper, **Preview on Desktop** shows it on the GNOME
-background for 15 seconds. The selected wallpaper returns automatically.
+Select a wallpaper to see its uncropped image and details. **Preview** plays
+a downloaded wallpaper as it really draws, at the size of the window's
+monitor: the video, the page in WebKit, or the scene from skwd-paper. Other
+listings get **Preview** when Steam has an animated or video preview of
+them. A scene preview runs in the viewer's own process: `gi://WpeBgGtk`
+imports skwd-paper's frames into a GL context of GTK's and reads each one
+back into a texture, a copy per frame that is cheap at preview size.
+The **+** in the header bar opens an item from a Workshop link, a
+`steam://url/CommunityFilePage/` link or a bare item ID.
 On x86-64,
 **Download** runs Valve's SteamCMD in the background. The first download asks
 for the Steam account that owns Wallpaper Engine; after a successful one, the
@@ -95,11 +100,12 @@ progress bar, and in **Show Log** on the toast of a failed download.
 SteamCMD runs in its own network namespace, so Steam treats it as a separate
 machine and does not log the desktop Steam client off.
 The viewer keeps these downloads in its own data directory and offers
-**Set as Wallpaper** when it finds the downloaded wallpaper.
+**Set as Wallpaper** when it finds the downloaded wallpaper, and **Delete**
+for its own downloads.
 
 **Installed** lists every item found on this computer, with the GNOME
 background as **None**. Click one to make it the wallpaper. The secondary
-click or a long press opens **Preview on Desktop**, **Steam Workshop** and,
+click or a long press opens **Preview**, **Steam Workshop** and,
 for the viewer's own downloads, **Delete**. Items that cannot be shown are
 dimmed and say why. The page reads the libraries again whenever it is opened
 or the window becomes active, so items the Steam client downloads appear on

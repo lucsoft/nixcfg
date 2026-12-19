@@ -12,7 +12,7 @@ import Vte from 'gi://Vte?version=3.91';
 
 import { SteamDownloadProgress } from './steam-progress.js';
 import {
-    APP_ID, PREVIEW_BUS, PREVIEW_SECONDS, isPlayable, itemDirectories, readProject, steamCmdDirectory,
+    APP_ID, isPlayable, itemDirectories, readProject, steamCmdDirectory,
     wallpaperEngineAssets, wallpaperEngineDirectory,
 } from './workshop.js';
 
@@ -292,8 +292,6 @@ class WorkshopWindow {
                 this.cancelDownload(job);
             this.request?.cancel();
             this.clearFilterReload();
-            if (this.desktopPreview)
-                this.stopDesktopPreview();
             this.settings.disconnect(changed);
             return false;
         });
@@ -844,19 +842,13 @@ class WorkshopWindow {
         let remoteMedia = null;
         const request = new Gio.Cancellable();
         const previewButton = new Gtk.Button({ label: 'Preview', visible: false });
+        // A downloaded wallpaper previews as itself, others as Steam's preview.
         previewButton.connect('clicked', () => {
-            const video = this.installed.get(id)?.video;
-            const source = video ? Gio.File.new_for_path(video) : remoteMedia;
-            if (source)
-                this.preview(item, image.paintable, source);
+            const project = this.installed.get(id);
+            if (project || remoteMedia)
+                this.preview(item.title, image.paintable, project ? { project } : { media: remoteMedia });
         });
         actions.append(previewButton);
-        const desktop = new Gtk.Button({
-            label: 'Preview on Desktop', visible: false,
-            tooltip_text: `Temporarily show this wallpaper on your desktop for ${PREVIEW_SECONDS} seconds`,
-        });
-        desktop.connect('clicked', () => this.previewDesktop(this.installed.get(id), desktop));
-        actions.append(desktop);
         const steam = new Gtk.Button({ label: 'Steam Workshop' });
         steam.connect('clicked', () => this.openInSteam(id));
         actions.append(steam);
@@ -888,8 +880,7 @@ class WorkshopWindow {
             const project = this.installed.get(id);
             const active = project?.dir === this.settings.get_string('item');
             const job = this.downloads.get(id);
-            previewButton.visible = Boolean(project?.video || remoteMedia);
-            desktop.visible = Boolean(project);
+            previewButton.visible = Boolean(project || remoteMedia);
             download.visible = Boolean(STEAMCMD) && !project && !job;
             assetsRow.visible = !project && isScene(item) && !wallpaperEngineAssets();
             downloadBox.visible = Boolean(job);
@@ -927,7 +918,7 @@ class WorkshopWindow {
         const preview = previewUrl(item.preview_url, 960);
         if (preview)
             this.loadPreview(image, preview, request);
-        if (!this.installed.get(id)?.video) {
+        if (!this.installed.has(id)) {
             this.findPreviewMedia(item, request).then(media => {
                 if (!request.is_cancelled()) {
                     remoteMedia = media;
@@ -936,48 +927,6 @@ class WorkshopWindow {
             });
         }
         dialog.present(this.window);
-    }
-
-    desktopPreviewCall(method, params = null) {
-        return Gio.DBus.session.call(PREVIEW_BUS.name, PREVIEW_BUS.path, PREVIEW_BUS.interface,
-            method, params, null, Gio.DBusCallFlags.NONE, 3000, null);
-    }
-
-    async previewDesktop(project, button = null) {
-        if (!isPlayable(project))
-            return;
-
-        if (button)
-            button.sensitive = false;
-        try {
-            await this.desktopPreviewCall('Start', new GLib.Variant('(s)', [project.dir]));
-            this.desktopPreview?.dismiss();
-            const toast = new Adw.Toast({
-                title: `Desktop preview lasts ${PREVIEW_SECONDS} seconds`,
-                button_label: 'End Preview', timeout: PREVIEW_SECONDS,
-            });
-            toast.connect('button-clicked', () => this.stopDesktopPreview());
-            toast.connect('dismissed', () => {
-                if (this.desktopPreview === toast)
-                    this.desktopPreview = null;
-            });
-            this.desktopPreview = toast;
-            this.overlay.add_toast(toast);
-            this.window.minimize();
-        } catch (error) {
-            const restart = error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD) ||
-                error.matches(Gio.DBusError, Gio.DBusError.UNKNOWN_OBJECT);
-            this.overlay.add_toast(new Adw.Toast({
-                title: restart ? 'Sign out and back in to enable desktop previews' : 'Could not preview the wallpaper on the desktop',
-            }));
-        } finally {
-            if (button)
-                button.sensitive = true;
-        }
-    }
-
-    stopDesktopPreview() {
-        this.desktopPreviewCall('Stop').catch(error => console.warn(error.message));
     }
 
     async findPreviewMedia(item, request) {
@@ -1005,43 +954,117 @@ class WorkshopWindow {
         return null;
     }
 
-    preview(item, paintable, file) {
-        const dialog = new Adw.Dialog({ title: item.title, content_width: 760, content_height: 510 });
+    // A real render of a downloaded wallpaper, or Steam's preview media.
+    async preview(title, paintable, { project = null, media = null }) {
+        const dialog = new Adw.Dialog({ title, content_width: 760, content_height: 510 });
         const toolbar = new Adw.ToolbarView();
         toolbar.add_top_bar(new Adw.HeaderBar());
         dialog.set_child(toolbar);
 
         const stack = new Gtk.Stack();
         const artwork = new Gtk.Picture({ paintable, content_fit: Gtk.ContentFit.CONTAIN });
-        const video = new Gtk.Video({ autoplay: true, loop: true });
         stack.add_named(artwork, 'artwork');
-        stack.add_named(video, 'video');
+        stack.add_named(new Adw.Spinner({ width_request: 32, height_request: 32,
+            halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER }), 'loading');
+        stack.visible_child_name = paintable ? 'artwork' : 'loading';
         toolbar.set_content(stack);
         const status = new Gtk.Label({
-            wrap: true, margin_start: 12, margin_end: 12, margin_top: 8, margin_bottom: 8,
+            wrap: true, visible: false, margin_start: 12, margin_end: 12, margin_top: 8, margin_bottom: 8,
         });
         status.add_css_class('dim-label');
         toolbar.add_bottom_bar(status);
-        const request = new Gio.Cancellable();
+        const failed = message => {
+            if (message)
+                console.warn(`wpebg: ${title} — ${message}`);
+            stack.visible_child_name = 'artwork';
+            status.label = 'This preview could not be played.';
+            status.visible = true;
+        };
+
+        let closed = false;
+        let stop = null;
         dialog.connect('closed', () => {
-            request.cancel();
-            video.media_stream?.pause();
-            video.media_stream = null;
+            closed = true;
+            stop?.();
         });
         dialog.present(this.window);
 
+        try {
+            if (project?.scene)
+                stop = await this.previewScene(project, stack, failed);
+            else if (project?.page)
+                stop = await this.previewPage(project, stack);
+            else if (project?.video || media)
+                stop = this.previewVideo(project?.video ? Gio.File.new_for_path(project.video) : media, stack, failed);
+        } catch (error) {
+            failed(error.message);
+        }
+        if (closed)
+            stop?.();
+    }
+
+    previewVideo(file, stack, failed) {
+        const video = new Gtk.Video({ autoplay: true, loop: true });
+        stack.add_named(video, 'live');
         const stream = Gtk.MediaFile.new_for_file(file);
         stream.muted = true;
         stream.connect('notify::error', () => {
-            if (stream.error && !request.is_cancelled()) {
-                stack.visible_child_name = 'artwork';
-                status.label = 'This preview could not be played.';
-                status.visible = true;
+            if (stream.error)
+                failed(stream.error.message);
+        });
+        video.media_stream = stream;
+        stack.visible_child_name = 'live';
+        return () => {
+            stream.pause();
+            video.media_stream = null;
+        };
+    }
+
+    // Loaded on first use: WebKit is heavy and only previews need it here.
+    async previewPage(project, stack) {
+        const { webView } = await import('./web-view.js');
+        const view = webView(project.dir, project);
+        stack.add_named(view, 'live');
+        stack.visible_child_name = 'live';
+        return () => view.terminate_web_process();
+    }
+
+    // skwd-paper renders at the size of the monitor showing this window,
+    // within 1920 pixels across, as reading frames back costs per pixel.
+    async previewScene(project, stack, failed) {
+        const assets = wallpaperEngineAssets();
+        if (!assets)
+            throw new Error('the assets of Wallpaper Engine are missing');
+        const { default: WpeBgGtk } = await import('gi://WpeBgGtk');
+        const display = this.window.get_display();
+        const surface = this.window.get_surface();
+        const monitor = (surface && display.get_monitor_at_surface(surface)) ?? display.get_monitors().get_item(0);
+        const { width, height } = monitor.geometry;
+        const scale = Math.min(monitor.scale_factor, 1920 / width);
+        const size = `${Math.round(width * scale)}x${Math.round(height * scale)}`;
+
+        const scene = WpeBgGtk.Scene.new();
+        const picture = new Gtk.Picture({ paintable: scene, content_fit: Gtk.ContentFit.CONTAIN });
+        stack.add_named(picture, 'live');
+        let shown = false;
+        scene.connect('invalidate-contents', () => {
+            if (!shown) {
+                shown = true;
+                stack.visible_child_name = 'live';
             }
         });
-        status.visible = false;
-        stack.visible_child_name = 'video';
-        video.media_stream = stream;
+        scene.connect('error', (_scene, message) => failed(message));
+        const assignment = JSON.stringify({
+            outputs: ['preview'],
+            source: { kind: 'we', path: project.dir },
+            mute: true,
+        });
+        const binary = GLib.canonicalize_filename('../../../../bin/wpebg-scene',
+            Gio.File.new_for_uri(import.meta.url).get_parent().get_path());
+        scene.start([binary, 'present-plasma', '--assignment', assignment, '--stream-size', size,
+            '--stream-fps', '30', '--stream-fd', '3', '--stream-logical', `${width}x${height}`,
+            '--stream-output', 'preview'], [`SKWD_WE_ASSETS=${assets}`]);
+        return () => scene.stop();
     }
 
     requestDownload(item, { changeAccount = false } = {}) {
@@ -1439,7 +1462,7 @@ class WorkshopWindow {
         const actions = new Gio.SimpleActionGroup();
         const project = parameter => this.libraryCards.find(({ project }) => project?.dir === parameter.unpack())?.project;
         for (const [name, run] of [
-            ['preview', target => this.previewDesktop(target)],
+            ['preview', target => this.preview(target.title, null, { project: target })],
             ['steam', target => this.openInSteam(target.id)],
             ['delete', target => this.confirmDelete(target)],
         ]) {
@@ -1610,7 +1633,7 @@ class WorkshopWindow {
                 menu.append_item(item);
             };
             if (!reason)
-                add('Preview on Desktop', 'preview');
+                add('Preview', 'preview');
             if (/^\d+$/.test(project.id))
                 add('Steam Workshop', 'steam');
             if (project.dir.startsWith(steamCmdDirectory + '/'))

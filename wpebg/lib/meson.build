@@ -31,6 +31,12 @@ deps = [
   dependency('egl'),
 ]
 
+gtk_deps = [
+  dependency('gio-2.0', version: '>= 2.76'),
+  dependency('gtk4', version: '>= 4.16'),
+  dependency('epoxy'),
+]
+
 gnome = import('gnome')
 
 subdir('src')
