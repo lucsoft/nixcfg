@@ -131,6 +131,14 @@ function deleteTree(file) {
     file.delete(null);
 }
 
+// The item ID in a Workshop link, a steam://url/CommunityFilePage/ link, or bare.
+function itemIdFromLink(text) {
+    const link = text.trim();
+    const match = link.match(/^(\d+)$/) ?? link.match(/CommunityFilePage\/(\d+)/i) ??
+        link.match(/filedetails\/?\?(?:[^#]*&)?id=(\d+)/i);
+    return match?.[1] ?? null;
+}
+
 function isScene(item) {
     return item.tags?.some(tag => tag.tag === 'Scene') ?? false;
 }
@@ -164,6 +172,9 @@ class WorkshopWindow {
         this.pages = new Adw.ViewStack({ vexpand: true });
         const switcher = new Adw.ViewSwitcher({ stack: this.pages, policy: Adw.ViewSwitcherPolicy.WIDE });
         const header = new Adw.HeaderBar({ title_widget: switcher });
+        const addLink = new Gtk.Button({ icon_name: 'list-add-symbolic', tooltip_text: 'Add from Link' });
+        addLink.connect('clicked', () => this.requestLink());
+        header.pack_start(addLink);
         toolbar.add_top_bar(header);
         const switcherBar = new Adw.ViewSwitcherBar({ stack: this.pages });
         toolbar.add_bottom_bar(switcherBar);
@@ -864,6 +875,10 @@ class WorkshopWindow {
         download.add_css_class('suggested-action');
         download.connect('clicked', () => this.requestDownload(item));
         actions.append(download);
+        const remove = new Gtk.Button({ label: 'Delete' });
+        remove.add_css_class('destructive-action');
+        remove.connect('clicked', () => this.confirmDelete(this.installed.get(id)));
+        actions.append(remove);
         const apply = new Gtk.Button({ label: 'Set as Wallpaper' });
         apply.add_css_class('suggested-action');
         actions.append(apply);
@@ -886,6 +901,7 @@ class WorkshopWindow {
                 showLog.visible = Boolean(job.terminal);
                 cancelDownload.sensitive = !job.cancelling;
             }
+            remove.visible = Boolean(project?.dir.startsWith(steamCmdDirectory + '/'));
             apply.visible = Boolean(project);
             apply.sensitive = !active;
             apply.label = active ? 'Current Wallpaper' : 'Set as Wallpaper';
@@ -1637,6 +1653,70 @@ class WorkshopWindow {
             this.refreshInstalled();
         });
         dialog.present(this.window);
+    }
+
+    requestLink() {
+        const entry = new Gtk.Entry({
+            placeholder_text: 'steam://url/CommunityFilePage/…', activates_default: true,
+        });
+        const dialog = new Adw.AlertDialog({
+            heading: 'Add from Link', body: 'Paste a Steam Workshop link or item ID.',
+            extra_child: entry, default_response: 'open', close_response: 'cancel',
+        });
+        dialog.add_response('cancel', 'Cancel');
+        dialog.add_response('open', 'Open');
+        dialog.set_response_appearance('open', Adw.ResponseAppearance.SUGGESTED);
+        const sync = () => dialog.set_response_enabled('open', Boolean(itemIdFromLink(entry.text)));
+        entry.connect('changed', sync);
+        sync();
+        // A link already copied is the usual case.
+        this.window.get_clipboard().read_text_async(null, (clipboard, result) => {
+            try {
+                const text = clipboard.read_text_finish(result);
+                if (text && !entry.text && itemIdFromLink(text))
+                    entry.text = text.trim();
+            } catch {
+                // Nothing to prefill.
+            }
+        });
+        dialog.connect('response', (_dialog, response) => {
+            const id = itemIdFromLink(entry.text);
+            if (response === 'open' && id)
+                this.openItem(id);
+        });
+        dialog.present(this.window);
+    }
+
+    async openItem(id) {
+        let item;
+        try {
+            const message = Soup.Message.new_from_encoded_form('POST',
+                'https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/',
+                `itemcount=1&publishedfileids%5B0%5D=${id}`);
+            const bytes = await this.session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
+            if (message.status_code !== Soup.Status.OK)
+                throw new Error(`Steam returned HTTP ${message.status_code}`);
+            item = JSON.parse(new TextDecoder().decode(bytes.get_data())).response?.publishedfiledetails?.[0];
+        } catch (error) {
+            console.warn(error.message);
+            this.overlay.add_toast(new Adw.Toast({ title: 'Could not reach the Steam Workshop' }));
+            return;
+        }
+        if (item?.result !== 1 || typeof item.title !== 'string') {
+            this.overlay.add_toast(new Adw.Toast({ title: 'No Workshop item with this ID' }));
+            return;
+        }
+        if (String(item.consumer_app_id) !== APP_ID) {
+            this.overlay.add_toast(new Adw.Toast({ title: 'This Workshop item is not a wallpaper' }));
+            return;
+        }
+        const description = (item.description ?? '').replace(/\[[^\]]*\]/g, '').trim();
+        this.showDetails({
+            ...item,
+            publishedfileid: id,
+            tags: (item.tags ?? []).map(({ tag }) => ({ tag, display_name: tag })),
+            short_description: description.length > 300 ? description.slice(0, 300).trimEnd() + '…' : description,
+        }, null);
     }
 
     openInSteam(id) {
