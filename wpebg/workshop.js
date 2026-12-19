@@ -143,7 +143,8 @@ export function readProject(dir) {
         preview: inside(dir, json.preview),
         video: type === 'video' && file && VIDEO.test(file) ? file : null,
         page: type === 'web' && file && PAGE.test(file) ? file : null,
-        scene: type === 'scene' && (inside(dir, 'scene.pkg') || file) !== null,
+        // Scenes made from a GIF ship gifscene.pkg instead of scene.pkg.
+        scene: type === 'scene' && (inside(dir, 'scene.pkg') || inside(dir, 'gifscene.pkg') || file) !== null,
         properties: json.general?.properties ?? {},
     };
 }
