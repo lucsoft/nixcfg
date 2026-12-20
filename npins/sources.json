@@ -11,10 +11,10 @@
       "version_upper_bound": null,
       "release_prefix": null,
       "submodules": false,
-      "version": "v0.2.51",
-      "revision": "f42079655d356d2503d4176a6888d15741e8fd8f",
-      "url": "https://api.github.com/repos/ardia-browser/ardia/tarball/refs/tags/v0.2.51",
-      "hash": "sha256-hDhE/Vz8uvtSXzRG4rAfd/pkQUECHrDgHs5z6hteBAM="
+      "version": "v0.2.52",
+      "revision": "8b25755537f6e9850031542a9ea399ede35983c3",
+      "url": "https://api.github.com/repos/ardia-browser/ardia/tarball/refs/tags/v0.2.52",
+      "hash": "sha256-I9h9qY9jvsGG0d6wbTnZlE43qx5pkW4kjO02r60RdO0="
     },
     "gnome-rounded-blur": {
       "type": "GitRelease",
@@ -41,16 +41,16 @@
       },
       "branch": "release-26.11",
       "submodules": false,
-      "revision": "51bc9304396d3db61783985de641b2b02ab02ff0",
-      "url": "https://github.com/nix-community/home-manager/archive/51bc9304396d3db61783985de641b2b02ab02ff0.tar.gz",
-      "hash": "sha256-OOuIG3z2opCga47+/GvUKIxi47Xdslk0OCxGDE6A5ng="
+      "revision": "9119e111003c5f7bacaf5c51e554f93d8c32f1f1",
+      "url": "https://github.com/nix-community/home-manager/archive/9119e111003c5f7bacaf5c51e554f93d8c32f1f1.tar.gz",
+      "hash": "sha256-vJwVuPSAgaguvZVio39P/dAYZvXuGq5iHJxAwUh1TF8="
     },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.11",
       "artifact": "nixexprs.tar.xz",
-      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.2936.d33083e70a19/nixexprs.tar.xz",
-      "hash": "sha256-XqV4e7MsWOcxW6pbiaMAGdJPAdGH+jvBebr6vhJhmAU="
+      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.3145.278fc0985ac9/nixexprs.tar.xz",
+      "hash": "sha256-OOOkS9mSubA41I+7frMerCJFGCvuxqoJ3x1J+IakMqg="
     },
     "nixpkgs-unstable": {
       "type": "Channel",
