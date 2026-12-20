@@ -12,7 +12,7 @@ let
 
   src = fetchurl {
     url = "https://github.com/ardia-browser/ardia/releases/download/v${version}/Ardia-${version}-linux-x64.AppImage";
-    hash = "sha256-X1tofp2+6f7aEAb7ce2RdPaDrrqdZNW7+P+rOrIUyds=";
+    hash = "sha256-xTvoFtH0YE5jTG8GeagwgEgMIPl+AShVC020UB+04m8=";
   };
 
   contents = appimageTools.extract { inherit pname version src; };
