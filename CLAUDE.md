@@ -82,14 +82,15 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   moment upstream publishes a new snapshot. Switch channels by re-adding the pin with
   `snapshot.tar.gz` instead, and set `"unpack": true` in the lock file,
   because `npins add url` writes `false`.
-- **`ardia`** — the Ardia browser, which no channel carries. It tracks the
-  stable channel: a release pin with `pre_releases: false`, so the nightlies
-  (`-nightly.N` tags) are skipped. Nothing builds from the pinned source;
-  `ardia/default.nix` takes only its `version` and downloads that release's
-  AppImage. The AppImage hash is a literal there, so after
-  `npins update ardia` the build fails once with the new hash — paste it in.
-  Check the CLI tarball inside the AppImage still works too: it changed
-  from Python to a Bun executable in 0.2.51, and patchelf breaks those.
+- **`ardia`** — the Ardia browser, which no channel carries. Upstream ships
+  a flake, but nothing here uses it as one: the pin tracks the `main` branch,
+  and `ardia/default.nix` calls the repo's own `nix/package.nix` with
+  `nix/stable.json`. That file holds the stable version and hash and moves
+  only when a stable release is published, so `npins update ardia` is the
+  whole update. Not a release-tag pin: the tag predates the commit that
+  advances `stable.json`, so it builds the previous release. The package
+  builds from the official tarball (patchelf, no FHS env), ships the CLI as
+  `ardia-cli`, and its launcher picks Wayland by itself.
 - **`skwd-paper`** — skwd-paper, the Vulkan renderer wpebg draws Wallpaper
   Engine scenes with, which no channel carries. A release pin on
   `liixini/skwd-wall` with `pre_releases: true`, since every release so far

@@ -1,20 +1,17 @@
 {
   "pins": {
     "ardia": {
-      "type": "GitRelease",
+      "type": "Git",
       "repository": {
         "type": "GitHub",
         "owner": "ardia-browser",
         "repo": "ardia"
       },
-      "pre_releases": false,
-      "version_upper_bound": null,
-      "release_prefix": null,
+      "branch": "main",
       "submodules": false,
-      "version": "v0.2.52",
-      "revision": "8b25755537f6e9850031542a9ea399ede35983c3",
-      "url": "https://api.github.com/repos/ardia-browser/ardia/tarball/refs/tags/v0.2.52",
-      "hash": "sha256-I9h9qY9jvsGG0d6wbTnZlE43qx5pkW4kjO02r60RdO0="
+      "revision": "4132577fe46a0d73f86ae6750829335bcb5a460a",
+      "url": "https://github.com/ardia-browser/ardia/archive/4132577fe46a0d73f86ae6750829335bcb5a460a.tar.gz",
+      "hash": "sha256-6ioM0qc1LHl1KgiD1tzNpfuHZPzP4nORWre+J8gdjqg="
     },
     "gnome-rounded-blur": {
       "type": "GitRelease",
