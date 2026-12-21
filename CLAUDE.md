@@ -58,6 +58,9 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   uses it instead of a `nix-channel` copy.
 - **`nixpkgs-unstable`** — Bottles only; the comment in `home.nix` says why
   and when it can go.
+- **`nixpkgs-claude-code`** — Claude Code only: a fork branch of the open
+  update PR NixOS/nixpkgs#605669, pinned to one commit and frozen, so
+  `npins update` leaves it. Drop it once nixos-unstable carries that version.
 - **`gnome-rounded-blur`** — the `gi://Blur` library blur-my-shell imports to
   round the corners of its blur; no channel carries it. Pinned to the release
   tag. `rounded-blur/default.nix` builds it against the pinned mutter. Upstream

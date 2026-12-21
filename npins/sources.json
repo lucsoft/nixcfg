@@ -49,6 +49,20 @@
       "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.3145.278fc0985ac9/nixexprs.tar.xz",
       "hash": "sha256-OOOkS9mSubA41I+7frMerCJFGCvuxqoJ3x1J+IakMqg="
     },
+    "nixpkgs-claude-code": {
+      "type": "Git",
+      "repository": {
+        "type": "GitHub",
+        "owner": "markus1189",
+        "repo": "nixpkgs"
+      },
+      "branch": "claude-code-2.1.353-to-2.1.354",
+      "submodules": false,
+      "revision": "c0fdcfd14c9bca49417ee28cefc8c0030a72aa3e",
+      "url": "https://github.com/markus1189/nixpkgs/archive/c0fdcfd14c9bca49417ee28cefc8c0030a72aa3e.tar.gz",
+      "hash": "sha256-YHAD2qgNxuZ0b5fYAPX7FoCdDGWvwRlBNfK5U625ibA=",
+      "frozen": true
+    },
     "nixpkgs-unstable": {
       "type": "Channel",
       "name": "nixos-unstable",

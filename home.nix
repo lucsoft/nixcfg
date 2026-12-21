@@ -44,12 +44,19 @@ let
   openagents = pkgs.callPackage ./openagents { endpoint = "https://agents.xcl.st"; };
 
 
+  # claude-code from the open update PR NixOS/nixpkgs#605669, until it
+  # reaches nixos-unstable. Drop this and use `unstable.claude-code` again.
+  claude-code-src = import sources.nixpkgs-claude-code {
+    inherit (pkgs) config;
+    inherit (pkgs.stdenv.hostPlatform) system;
+  };
+
   # The package's wrapper puts alsa-lib on LD_LIBRARY_PATH for voice input,
   # and every process Claude Code starts inherits it: Wine's sdl2-compat then
   # fails to load SDL3 and games lose the Steam controller. The line goes;
   # patchelf cannot add alsa-lib to the runpath instead, as the bun-compiled
   # binary then runs bare bun.
-  claude-code = unstable.claude-code.overrideAttrs (old: {
+  claude-code = claude-code-src.claude-code.overrideAttrs (old: {
     postFixup = (old.postFixup or "") + ''
       sed -i '/LD_LIBRARY_PATH/d' $out/bin/claude
     '';
