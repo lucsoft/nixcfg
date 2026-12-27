@@ -31,7 +31,7 @@ PanelWindow {
         spacing: 10
         Repeater {
             model: server.trackedNotifications
-            delegate: Rectangle {
+            delegate: Glass {
                 id: toast
                 required property var modelData
                 width: stack.width

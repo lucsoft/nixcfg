@@ -113,7 +113,7 @@ Item {
         Repeater {
             id: spaceTiles
             model: ScriptModel { values: root.spaces }
-            delegate: Rectangle {
+            delegate: Glass {
                 id: tile
                 required property var modelData
                 readonly property bool current: modelData === root.workspace
@@ -121,7 +121,6 @@ Item {
                 height: 128
                 width: height * root.aspect
                 radius: 16
-                color: Theme.glass
                 border { width: aimed ? 3 : current ? 2 : 0; color: Qt.rgba(1, 1, 1, aimed ? 1 : 0.75) }
                 readonly property bool aimed: root.target === modelData && root.carried.workspace !== modelData
                 function pick(): void { if (current) Session.close(); else modelData.activate(); }
@@ -150,10 +149,9 @@ Item {
                 }
             }
         }
-        Rectangle {
+        Glass {
             id: plus
             width: 56; height: 128; radius: 16
-            color: Theme.glass
             border { width: root.target === plus ? 3 : 0; color: "white" }
             Symbol { anchors.centerIn: parent; name: "list-add-symbolic"; size: 18 }
             MouseArea {

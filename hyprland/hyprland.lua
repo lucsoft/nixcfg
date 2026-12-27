@@ -48,28 +48,27 @@ if hl.plugin.hyprglass then
     local hg = hl.plugin.hyprglass
     hg.config({
         default_theme = "dark",
-        layers = { enabled = true, mask_mode = "contour", mask_threshold = 0.1 },
+        layers = { enabled = true, mask_mode = "contour", mask_threshold = 0.08, mask_feather = 0.12 },
     })
-    -- Liquid Greeter's glass: a sharp lens at the rim, a soft face, light from
-    -- the upper left.
+    -- Liquid Greeter's glass: a sharp lens at the rim, a soft face.
     hg.preset("greeter", {
         inherits = "clear",
-        blur_strength = 0.55,
+        blur_strength = 0.35,
         glass_opacity = 1.0,
-        tint_color = 0x21212133,
-        refraction_strength = 0.6,
-        edge_thickness_px = 15,
-        edge_height = 26,
+        tint_color = 0x2121211a,
+        brightness = 0.96, contrast = 1.0, saturation = 1.15, adaptive_dim = 0.22,
+        refraction_strength = 1.0,
+        edge_thickness_px = 18,
+        edge_height = 34,
         fresnel_strength = 0.35,
-        fresnel_reflection = 0.3,
+        fresnel_reflection = 0.45,
         specular_strength = 0.35,
-        bevel_strength = 0.55,
-        bevel_size = 1.6,
+        bevel_strength = 0, -- shell/Glass.qml draws the edge light
         bevel_angle = 325,
         chromatic_aberration = 0.12,
     })
     -- Result lists and notifications carry text, so more blur.
-    hg.preset("sheet", { inherits = "greeter", blur_strength = 1.3, tint_color = 0x1c1c1c40 })
+    hg.preset("sheet", { inherits = "greeter", blur_strength = 0.9, tint_color = 0x1c1c1c30, adaptive_dim = 0.35 })
     -- The digits are thin strokes: all rim.
     hg.preset("digits", {
         inherits = "greeter", blur_strength = 0.1, tint_color = 0xffffff0a, brightness = 1.15,
@@ -80,11 +79,11 @@ if hl.plugin.hyprglass then
         inherits = "clear", xray = true, blur_strength = 2.0, brightness = 0.9, contrast = 1.08, saturation = 1.2,
         refraction_strength = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
     })
-    hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03 })
+    hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03, mask_feather = 0 })
     hg.layer("glass-bar", { preset = "greeter" })
     hg.layer("glass-overlay", { preset = "sheet" })
     hg.layer("glass-toasts", { preset = "sheet" })
-    hg.layer("glass-volume", { preset = "sheet" })
+    hg.layer("glass-volume", { preset = "greeter" })
     hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha" })
 end
 

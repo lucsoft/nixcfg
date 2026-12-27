@@ -32,13 +32,12 @@ PanelWindow {
         y: root.shown ? 0 : -root.implicitHeight
         Behavior on y { NumberAnimation { duration: 260; easing.type: Easing.OutQuint } }
 
-        Rectangle {
+        Glass {
             id: left
             x: 14; y: 12
             width: leftRow.implicitWidth + 28
             height: 38
             radius: height / 2
-            color: Theme.glass
 
             RowLayout {
                 id: leftRow
@@ -68,14 +67,13 @@ PanelWindow {
             }
         }
 
-        Rectangle {
+        Glass {
             id: right
             anchors { right: parent.right; rightMargin: 14 }
             y: 12
             width: rightRow.implicitWidth + 32
             height: 38
             radius: height / 2
-            color: Theme.glass
 
             RowLayout {
                 id: rightRow

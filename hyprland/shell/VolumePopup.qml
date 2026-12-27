@@ -23,7 +23,7 @@ PanelWindow {
     Timer { id: hide; interval: 1500; onTriggered: root.open = false }
     Connections { target: Audio; function onChanged(): void { root.show(); } }
 
-    Rectangle {
+    Glass {
         id: card
         width: parent.width
         height: 56

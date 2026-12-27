@@ -2,7 +2,7 @@ import QtQuick
 import Quickshell.Hyprland
 import Quickshell.Widgets
 
-Rectangle {
+Glass {
     id: root
     readonly property int icon: 46
     // Favourites first, then whatever else is running.
@@ -20,7 +20,6 @@ Rectangle {
     width: row.width + 24
     height: icon + 26
     radius: 26
-    color: Theme.glass
 
     Row {
         id: row

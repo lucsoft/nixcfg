@@ -74,7 +74,7 @@ Item {
             onAccepted: root.accept(root.results[root.selected])
             Component.onCompleted: { input.forceActiveFocus(); input.cursorPosition = text.length; }
         }
-        Rectangle {
+        Glass {
             id: card
             y: field.height + 12
             width: parent.width

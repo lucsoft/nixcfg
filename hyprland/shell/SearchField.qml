@@ -1,7 +1,7 @@
 import QtQuick
 
 // The greeter's password field, looking for something else.
-Rectangle {
+Glass {
     id: root
     property alias text: input.text
     property alias input: input
@@ -11,7 +11,6 @@ Rectangle {
 
     height: 58
     radius: height / 2
-    color: Theme.glass
 
     Symbol { id: glyph; anchors { left: parent.left; leftMargin: 22; verticalCenter: parent.verticalCenter } name: "system-search-symbolic"; size: 20 }
     TextInput {
