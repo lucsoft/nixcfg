@@ -11,7 +11,7 @@ hl.env("XCURSOR_THEME", "Adwaita")
 hl.env("XCURSOR_SIZE", "24")
 
 hl.config({
-    general = { gaps_in = 5, gaps_out = 10, border_size = 0, layout = "dwindle", resize_on_border = true, allow_tearing = true },
+    general = { gaps_in = 5, gaps_out = 10, border_size = 0, layout = "dwindle", resize_on_border = true },
     decoration = {
         rounding = 14,
         rounding_power = 2.4,
@@ -98,7 +98,7 @@ for _, match in ipairs({
     { content = "game" },
     { class = "^(gamescope|steam_app_.*)$" },
 }) do
-    hl.window_rule({ match = match, fullscreen = true, immediate = true, idle_inhibit = "fullscreen" })
+    hl.window_rule({ match = match, fullscreen = true, idle_inhibit = "fullscreen" })
 end
 
 -- The wallpaper stops drawing behind a fullscreen window.
