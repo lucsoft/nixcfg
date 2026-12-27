@@ -35,6 +35,9 @@ hl.curve("spring", { type = "spring", mass = 1, stiffness = 260, damping = 28 })
 hl.animation({ leaf = "windows", enabled = true, speed = 4, spring = "spring", style = "popin 92%" })
 hl.animation({ leaf = "fade", enabled = true, speed = 2.5, bezier = "out" })
 hl.animation({ leaf = "layers", enabled = true, speed = 2.5, bezier = "out", style = "fade" })
+-- The shell animates opening itself; a fade on top would show windows twice.
+hl.animation({ leaf = "layersIn", enabled = false })
+hl.animation({ leaf = "fadeLayersIn", enabled = false })
 hl.animation({ leaf = "workspaces", enabled = true, speed = 4, spring = "spring", style = "slide" })
 
 -- Glass ----------------------------------------------------------------------

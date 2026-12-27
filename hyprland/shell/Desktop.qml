@@ -17,7 +17,7 @@ PanelWindow {
     color: "transparent"
     mask: Region {}
     // The backdrop shows the wallpaper with everything on its layers.
-    visible: Session.mode !== "overview" && Session.mode !== "launchpad"
+    visible: Session.shown !== "overview" && Session.shown !== "launchpad"
 
     Text {
         x: 72

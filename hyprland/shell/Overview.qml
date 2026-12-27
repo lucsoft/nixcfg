@@ -9,35 +9,49 @@ Item {
     required property var monitor
     readonly property var workspace: monitor?.activeWorkspace
     readonly property var windows: workspace?.toplevels.values.filter(window => window.wayland) ?? []
-    readonly property var spaces: Hyprland.workspaces.values.filter(space => space.id > 0)
+    readonly property var spaces: Hyprland.workspaces.values
         .filter(space => space.id > 0 && space.monitor === monitor)
         .sort((a, b) => a.id - b.id)
     readonly property real aspect: width / Math.max(1, height)
 
     // Rows of equal height, each window at its own aspect ratio; the row count
-    // that leaves the windows largest wins.
+    // that leaves the windows largest wins. Neighbours stay neighbours, so that
+    // no window crosses another on its way.
     readonly property var layout: {
         const gap = 36, area = stage, best = { height: 0, boxes: [] };
-        const ratio = window => {
-            const size = window.lastIpcObject?.size;
+        const ratio = i => {
+            const size = windows[i].lastIpcObject?.size;
             return size && size[1] > 0 ? size[0] / size[1] : 16 / 10;
         };
+        const middle = (i, axis) => {
+            const info = windows[i].lastIpcObject;
+            return info?.at && info?.size ? info.at[axis] + info.size[axis] / 2 : 0;
+        };
+        const byHeight = windows.map((_, i) => i).sort((a, b) => middle(a, 1) - middle(b, 1) || middle(a, 0) - middle(b, 0));
         for (let rows = 1; rows <= Math.min(3, windows.length); rows++) {
             const perRow = Math.ceil(windows.length / rows), lines = [];
             for (let i = 0; i < windows.length; i += perRow)
-                lines.push(windows.slice(i, i + perRow).map(ratio));
+                lines.push(byHeight.slice(i, i + perRow).sort((a, b) => middle(a, 0) - middle(b, 0)));
             let height = (area.height - gap * (lines.length - 1)) / lines.length;
             for (const line of lines)
-                height = Math.min(height, (area.width - gap * (line.length - 1)) / line.reduce((sum, r) => sum + r, 0));
+                height = Math.min(height, (area.width - gap * (line.length - 1)) / line.reduce((sum, i) => sum + ratio(i), 0));
             height = Math.min(height, area.height * 0.8);
             if (height <= best.height) continue;
             best.height = height;
             best.boxes = [];
             const top = (area.height - height * lines.length - gap * (lines.length - 1)) / 2;
             lines.forEach((line, row) => {
-                let x = (area.width - line.reduce((sum, r) => sum + r * height, 0) - gap * (line.length - 1)) / 2;
-                for (const r of line) {
-                    best.boxes.push({ x, y: top + row * (height + gap), width: r * height, height });
+                let x = (area.width - line.reduce((sum, i) => sum + ratio(i) * height, 0) - gap * (line.length - 1)) / 2;
+                for (const i of line) {
+                    const r = ratio(i);
+                    const box = { x, y: top + row * (height + gap), width: r * height, height };
+                    // Never larger than the window is.
+                    const real = windows[i].lastIpcObject?.size?.[1] ?? height;
+                    const shrink = Math.min(1, real / height);
+                    best.boxes[i] = {
+                        x: box.x + box.width * (1 - shrink) / 2, y: box.y + height * (1 - shrink) / 2,
+                        width: box.width * shrink, height: height * shrink,
+                    };
                     x += r * height + gap;
                 }
             });
@@ -45,9 +59,12 @@ Item {
         return best.boxes;
     }
 
+    function mix(from: real, to: real): real { return from + (to - from) * Session.progress; }
+
     Row {
         id: strip
         anchors { top: parent.top; topMargin: 72; horizontalCenter: parent.horizontalCenter }
+        transform: Translate { y: root.mix(-220, 0) }
         spacing: 16
         Repeater {
             model: root.spaces
@@ -97,13 +114,22 @@ Item {
         anchors { top: strip.bottom; topMargin: 48; bottom: parent.bottom; bottomMargin: 156; left: parent.left; right: parent.right; margins: 120 }
 
         Repeater {
+            id: tiles
             model: root.windows
             delegate: MouseArea {
                 id: window
                 required property var modelData
                 required property int index
                 readonly property var box: root.layout[index] ?? { x: 0, y: 0, width: 0, height: 0 }
-                x: box.x; y: box.y; width: box.width; height: box.height
+                readonly property var info: modelData.lastIpcObject
+                // Where the window really is, seen from the stage.
+                readonly property var from: info?.at && info?.size ? {
+                    x: info.at[0] - (root.monitor?.x ?? 0) - stage.x, y: info.at[1] - (root.monitor?.y ?? 0) - stage.y,
+                    width: info.size[0], height: info.size[1],
+                } : box
+                x: root.mix(from.x, box.x); y: root.mix(from.y, box.y)
+                width: root.mix(from.width, box.width); height: root.mix(from.height, box.height)
+                z: (info?.floating ? 1000 : 0) - (info?.focusHistoryID ?? 0)
                 hoverEnabled: true
                 acceptedButtons: Qt.LeftButton | Qt.MiddleButton
                 onClicked: event => {
@@ -116,8 +142,9 @@ Item {
                     anchors.fill: parent
                     radius: 14
                     color: "transparent"
-                    ScreencopyView { anchors.fill: parent; captureSource: window.modelData.wayland; live: true }
+                    ScreencopyView { id: picture; anchors.fill: parent; captureSource: window.modelData.wayland; live: true; onHasContentChanged: root.check() }
                 }
+                readonly property bool drawn: picture.hasContent
                 Rectangle {
                     anchors { fill: parent; margins: -3 }
                     radius: 17
@@ -127,6 +154,7 @@ Item {
                 }
                 Row {
                     anchors { top: parent.bottom; topMargin: 12; horizontalCenter: parent.horizontalCenter }
+                    opacity: Session.progress
                     spacing: 8
                     IconImage { width: 20; height: 20; source: Apps.icon(Apps.forWindow(window.modelData.wayland.appId)) }
                     Label {
@@ -139,5 +167,12 @@ Item {
         }
     }
 
-    Dock { anchors { bottom: parent.bottom; bottomMargin: 26; horizontalCenter: parent.horizontalCenter } }
+    function check(): void {
+        for (let i = 0; i < tiles.count; i++)
+            if (!tiles.itemAt(i)?.drawn) return;
+        Session.ready = true;
+    }
+    Component.onCompleted: check()
+
+    Dock { transform: Translate { y: root.mix(140, 0) } anchors { bottom: parent.bottom; bottomMargin: 26; horizontalCenter: parent.horizontalCenter } }
 }
