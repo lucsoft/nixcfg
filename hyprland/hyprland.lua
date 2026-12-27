@@ -123,6 +123,7 @@ local function key(combo, dispatcher, opts) hl.bind(combo, dispatcher, opts) end
 
 -- On release, so that a combination with Super does not open the overview too.
 key("Super_L", hl.dsp.global("glass:overview"), { release = true })
+key("Super_L", hl.dsp.global("glass:prepare"), { non_consuming = true })
 key("SUPER + space", hl.dsp.global("glass:spotlight"))
 key("SUPER + A", hl.dsp.global("glass:launchpad"))
 

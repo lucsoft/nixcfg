@@ -200,9 +200,10 @@ Item {
                     anchors.fill: parent
                     radius: 14
                     color: "transparent"
-                    Picture { id: picture; anchors.fill: parent; source: window.modelData.wayland; onHasContentChanged: root.check() }
+                    Picture { id: picture; anchors.fill: parent; source: window.modelData.wayland }
                 }
                 readonly property bool drawn: picture.hasContent
+                onDrawnChanged: root.check()
                 Rectangle {
                     anchors { fill: parent; margins: -3 }
                     radius: 17

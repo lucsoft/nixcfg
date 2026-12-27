@@ -15,6 +15,7 @@ PanelWindow {
     function hold(): void { held = true; release.restart(); }
     Timer { id: release; interval: 80; onTriggered: root.held = false }
     onVisibleChanged: hold()
+    Connections { target: Session; function onModeChanged(): void { if (Session.mode) root.hold(); } }
     Connections {
         target: root.monitor
         function onActiveWorkspaceChanged(): void { if (Session.mode) root.hold(); }
@@ -37,7 +38,7 @@ PanelWindow {
     exclusionMode: ExclusionMode.Ignore
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
-    visible: Session.shown !== "" && monitor === Session.monitor
+    visible: (Session.shown !== "" || Session.prepared) && monitor === Session.monitor
     mask: Session.mode ? null : nothing
     Region { id: nothing }
 
@@ -47,7 +48,7 @@ PanelWindow {
         active: root.visible
         focus: true
         sourceComponent: Session.shown === "launchpad" ? launchpad : Session.shown === "spotlight" ? spotlight : overview
-        opacity: Session.shown === "overview" ? 1 : Session.progress
+        opacity: Session.shown === "overview" ? 1 : Session.prepared ? 0 : Session.progress
         scale: Session.shown === "launchpad" ? 1.08 - 0.08 * Session.progress : 1
     }
     Component { id: launchpad; Launchpad {} }

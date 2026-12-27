@@ -1,5 +1,6 @@
 //@ pragma UseQApplication
 //@ pragma IconTheme Adwaita
+import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
@@ -15,6 +16,9 @@ ShellRoot {
     // Bound in hyprland.lua through hl.dsp.global. Super is a release bind, and
     // Hyprland sends only `released` for those.
     GlobalShortcut { appid: "glass"; name: "overview"; onReleased: Session.mode ? Session.close() : Session.open("overview") }
+    GlobalShortcut { appid: "glass"; name: "prepare"; onPressed: Session.prepare() }
+    // The first time takes a second, for icons and shaders. Spend it unseen.
+    Timer { running: true; interval: 1500; onTriggered: Session.prepare() }
     GlobalShortcut { appid: "glass"; name: "launchpad"; onPressed: Session.toggle("launchpad") }
     GlobalShortcut { appid: "glass"; name: "spotlight"; onPressed: Session.toggle("spotlight") }
     // The keys show it too, since at either end they change nothing.

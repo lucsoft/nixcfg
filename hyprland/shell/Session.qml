@@ -24,11 +24,24 @@ Singleton {
     Behavior on progress { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
     Timer { running: !root.ready; interval: 150; onTriggered: root.ready = true }
 
+    // Pressing Super already builds the overview, unseen, so that letting go
+    // only has to start it. Super may turn into another shortcut instead.
+    property bool prepared: false
+    Timer { id: unused; interval: 800; onTriggered: root.prepared = false }
+    function prepare(): void {
+        if (shown || prepared) return;
+        Hyprland.refreshToplevels();
+        ready = false;
+        prepared = true;
+        unused.restart();
+    }
+
     function open(next: string, text = ""): void {
         Hyprland.refreshToplevels();
-        if (next === "overview" && progress === 0) ready = false;
+        if (next === "overview" && progress === 0 && !prepared) ready = false;
         query = text;
         mode = next;
+        prepared = false;
     }
     function close(): void { mode = ""; query = ""; ready = true; }
     function toggle(next: string): void { mode === next ? close() : open(next); }
