@@ -191,6 +191,12 @@ in
   networking.hostName = "nixos";
   networking.networkmanager.enable = true;
 
+  # Off on purpose: LAN games find each other by broadcast on ever new ports.
+  # Every listening service is reachable, also over the public IPv6 address
+  # unless the router filters it. The port lists below only matter if this is
+  # turned on again.
+  networking.firewall.enable = false;
+
   # GTA IV LAN via XLiveLessNess (lutris-configs/gta4.yaml): 39000 = shared
   # lobby broadcast port, 39001+ = one port per running game instance.
   networking.firewall.allowedUDPPortRanges = [ { from = 39000; to = 39010; } ];
@@ -228,42 +234,56 @@ in
   #   111  marked traffic without an exit-node route is dropped, never direct
   # 0x1bd00 is NetBird's mark for its own WireGuard packets.
   users.groups.mullvad = { };
-  networking.firewall.extraCommands = let ip = "${pkgs.iproute2}/bin/ip"; in ''
-    for f in -4 -6; do
-      for prio in 107 108 111; do ${ip} $f rule del priority $prio 2>/dev/null || true; done
-      ${ip} $f rule add priority 107 not fwmark 0x1bd00 lookup 7120 suppress_prefixlength 0
-      ${ip} $f rule add priority 108 not fwmark 0x6d76 lookup main
-      ${ip} $f rule add priority 111 fwmark 0x6d76 unreachable
-    done
-    for ipt in iptables ip6tables; do
-      # Only unmarked packets: WireGuard's encrypted packets still belong to
-      # the sending socket, and re-marking them loops them into the tunnel.
-      $ipt -t mangle -D OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76 2>/dev/null || true
-      $ipt -t mangle -A OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76
-      # The source address was picked before the mark rerouted the packet,
-      # so it is still the LAN's; rewrite it to NetBird's.
-      $ipt -t nat -D POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE 2>/dev/null || true
-      $ipt -t nat -A POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE
-    done
-    # NetBird's resolver would forward the group's DNS directly; send it to
-    # Mullvad's public DNS through the tunnel instead.
-    for proto in udp tcp; do
-      iptables -t nat -D OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2 2>/dev/null || true
-      iptables -t nat -A OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2
-    done
-  '';
-  networking.firewall.extraStopCommands = let ip = "${pkgs.iproute2}/bin/ip"; in ''
-    for f in -4 -6; do
-      for prio in 107 108 111; do ${ip} $f rule del priority $prio 2>/dev/null || true; done
-    done
-    for ipt in iptables ip6tables; do
-      $ipt -t mangle -D OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76 2>/dev/null || true
-      $ipt -t nat -D POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE 2>/dev/null || true
-    done
-    for proto in udp tcp; do
-      iptables -t nat -D OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2 2>/dev/null || true
-    done
-  '';
+
+  # A service of its own, not networking.firewall.extraCommands: the firewall
+  # is off, and without these rules the group's traffic would go out directly.
+  systemd.services.mullvad-routing = {
+    description = "Route the mullvad group through NetBird's exit node";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "network-pre.target" ];
+    wants = [ "network-pre.target" ];
+    path = [ pkgs.iproute2 pkgs.iptables ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      for f in -4 -6; do
+        for prio in 107 108 111; do ip $f rule del priority $prio 2>/dev/null || true; done
+        ip $f rule add priority 107 not fwmark 0x1bd00 lookup 7120 suppress_prefixlength 0
+        ip $f rule add priority 108 not fwmark 0x6d76 lookup main
+        ip $f rule add priority 111 fwmark 0x6d76 unreachable
+      done
+      for ipt in iptables ip6tables; do
+        # Only unmarked packets: WireGuard's encrypted packets still belong to
+        # the sending socket, and re-marking them loops them into the tunnel.
+        $ipt -w -t mangle -D OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76 2>/dev/null || true
+        $ipt -w -t mangle -A OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76
+        # The source address was picked before the mark rerouted the packet,
+        # so it is still the LAN's; rewrite it to NetBird's.
+        $ipt -w -t nat -D POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE 2>/dev/null || true
+        $ipt -w -t nat -A POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE
+      done
+      # NetBird's resolver would forward the group's DNS directly; send it to
+      # Mullvad's public DNS through the tunnel instead.
+      for proto in udp tcp; do
+        iptables -w -t nat -D OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2 2>/dev/null || true
+        iptables -w -t nat -A OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2
+      done
+    '';
+    preStop = ''
+      for f in -4 -6; do
+        for prio in 107 108 111; do ip $f rule del priority $prio 2>/dev/null || true; done
+      done
+      for ipt in iptables ip6tables; do
+        $ipt -w -t mangle -D OUTPUT -m owner --gid-owner mullvad -m mark --mark 0 -j MARK --set-mark 0x6d76 2>/dev/null || true
+        $ipt -w -t nat -D POSTROUTING -m owner --gid-owner mullvad -o wt0 -j MASQUERADE 2>/dev/null || true
+      done
+      for proto in udp tcp; do
+        iptables -w -t nat -D OUTPUT -m owner --gid-owner mullvad -p $proto --dport 53 -j DNAT --to-destination 194.242.2.2 2>/dev/null || true
+      done
+    '';
+  };
 
   # Keys only — there is no password worth brute-forcing a public port with.
   services.openssh = {
