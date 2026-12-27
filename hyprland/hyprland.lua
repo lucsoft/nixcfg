@@ -1,6 +1,6 @@
 -- The session's config. default.nix fills in the store paths.
 
-hl.monitor({ output = "", mode = "highrr", position = "auto", scale = 1 })
+hl.monitor({ output = "", mode = "highres", position = "auto", scale = 1 })
 
 hl.on("hyprland.start", function()
     hl.exec_cmd("systemctl --user start glass-shell glass-wallpaper glass-idle glass-polkit")
