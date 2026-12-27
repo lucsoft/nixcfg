@@ -1,0 +1,159 @@
+-- The session's config. default.nix fills in the store paths.
+
+hl.monitor({ output = "", mode = "highrr", position = "auto", scale = 1 })
+
+hl.on("hyprland.start", function()
+    hl.exec_cmd("systemctl --user start glass-shell glass-wallpaper glass-idle glass-polkit")
+end)
+
+hl.env("NIXOS_OZONE_WL", "1")
+hl.env("XCURSOR_THEME", "Adwaita")
+hl.env("XCURSOR_SIZE", "24")
+
+hl.config({
+    general = { gaps_in = 5, gaps_out = 10, border_size = 0, layout = "dwindle", resize_on_border = true, allow_tearing = true },
+    decoration = {
+        rounding = 14,
+        rounding_power = 2.4,
+        shadow = { enabled = true, range = 24, render_power = 3, color = "rgba(00000066)" },
+        blur = { enabled = true, size = 8, passes = 3 },
+    },
+    dwindle = { preserve_split = true },
+    input = { kb_layout = "de", kb_variant = "nodeadkeys", numlock_by_default = true, follow_mouse = 2 },
+    misc = {
+        disable_hyprland_logo = true,
+        disable_splash_rendering = true,
+        force_default_wallpaper = 0,
+        focus_on_activate = true,
+        vrr = 2,   -- fullscreen only
+    },
+    ecosystem = { no_update_news = true, no_donation_nag = true },
+})
+
+hl.curve("out", { type = "bezier", points = { { 0.22, 1 }, { 0.36, 1 } } })
+hl.curve("spring", { type = "spring", mass = 1, stiffness = 260, damping = 28 })
+hl.animation({ leaf = "windows", enabled = true, speed = 4, spring = "spring", style = "popin 92%" })
+hl.animation({ leaf = "fade", enabled = true, speed = 2.5, bezier = "out" })
+hl.animation({ leaf = "layers", enabled = true, speed = 2.5, bezier = "out", style = "fade" })
+hl.animation({ leaf = "workspaces", enabled = true, speed = 4, spring = "spring", style = "slide" })
+
+-- Glass ----------------------------------------------------------------------
+
+hl.plugin.load("@hyprglass@/lib/libhyprglass.so")
+
+if hl.plugin.hyprglass then
+    local hg = hl.plugin.hyprglass
+    hg.config({
+        default_theme = "dark",
+        layers = { enabled = true, mask_mode = "contour", mask_threshold = 0.1 },
+    })
+    -- Liquid Greeter's glass: a sharp lens at the rim, a soft face, light from
+    -- the upper left.
+    hg.preset("greeter", {
+        inherits = "clear",
+        blur_strength = 0.55,
+        glass_opacity = 1.0,
+        tint_color = 0x21212133,
+        refraction_strength = 0.6,
+        edge_thickness_px = 15,
+        edge_height = 26,
+        fresnel_strength = 0.35,
+        fresnel_reflection = 0.3,
+        specular_strength = 0.35,
+        bevel_strength = 0.55,
+        bevel_size = 1.6,
+        bevel_angle = 325,
+        chromatic_aberration = 0.12,
+    })
+    -- Result lists and notifications carry text, so more blur.
+    hg.preset("sheet", { inherits = "greeter", blur_strength = 1.3, tint_color = 0x1c1c1c40 })
+    -- The digits are thin strokes: all rim.
+    hg.preset("digits", {
+        inherits = "greeter", blur_strength = 0.1, tint_color = 0xffffff0a, brightness = 1.15,
+        refraction_strength = 1.0, edge_thickness_px = 10, edge_height = 34,
+        fresnel_strength = 0.6, bevel_strength = 1.0, bevel_size = 2.2,
+    })
+    hg.preset("backdrop", {
+        inherits = "clear", xray = true, blur_strength = 2.0, brightness = 0.9, contrast = 1.08, saturation = 1.2,
+        refraction_strength = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
+    })
+    hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03 })
+    hg.layer("glass-bar", { preset = "greeter" })
+    hg.layer("glass-overlay", { preset = "sheet" })
+    hg.layer("glass-toasts", { preset = "sheet" })
+    hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha" })
+end
+
+hl.layer_rule({ match = { namespace = "glass-backdrop" }, order = 1 })
+hl.layer_rule({ match = { namespace = "glass-bar" }, no_anim = true })
+
+-- Games ----------------------------------------------------------------------
+
+-- Straight to fullscreen: no gaps, no bar, no compositing. Not every .exe:
+-- those are launchers and installers too, and Wine games ask for it themselves.
+for _, match in ipairs({
+    { content = "game" },
+    { class = "^(gamescope|steam_app_.*)$" },
+}) do
+    hl.window_rule({ match = match, fullscreen = true, immediate = true, idle_inhibit = "fullscreen" })
+end
+
+-- The wallpaper stops drawing behind a fullscreen window.
+local function update_wallpaper()
+    local covered = true
+    for _, monitor in ipairs(hl.get_monitors()) do
+        local workspace = monitor.active_workspace
+        covered = covered and workspace ~= nil and workspace.has_fullscreen
+    end
+    hl.exec_cmd("@wallpaper@ " .. (covered and "pause" or "resume"))
+end
+for _, event in ipairs({ "window.fullscreen", "window.close", "workspace.active" }) do
+    hl.on(event, update_wallpaper)
+end
+
+hl.window_rule({ match = { class = ".*" }, suppress_event = "maximize" })
+hl.window_rule({ match = { class = "^(xdg-desktop-portal-gtk|org.gnome.Calculator|org.gnome.NautilusPreviewer|.*[Pp]olkit.*)$" }, float = true, center = true })
+
+-- Keys -----------------------------------------------------------------------
+
+local function key(combo, dispatcher, opts) hl.bind(combo, dispatcher, opts) end
+
+-- On release, so that a combination with Super does not open the overview too.
+key("Super_L", hl.dsp.global("glass:overview"), { release = true })
+key("SUPER + space", hl.dsp.global("glass:spotlight"))
+key("SUPER + A", hl.dsp.global("glass:launchpad"))
+
+key("SUPER + Return", hl.dsp.exec_cmd("kgx"))
+key("SUPER + E", hl.dsp.exec_cmd("nautilus --new-window"))
+key("SUPER + L", hl.dsp.exec_cmd("loginctl lock-session"))
+key("SUPER + Q", hl.dsp.window.close())
+key("ALT + F4", hl.dsp.window.close())
+key("SUPER + F", hl.dsp.window.fullscreen())
+key("SUPER + V", hl.dsp.window.float({ action = "toggle" }))
+key("SUPER + J", hl.dsp.layout("togglesplit"))
+key("ALT + Tab", hl.dsp.window.cycle_next())
+key("Print", hl.dsp.exec_cmd("grimblast --freeze copysave area"))
+key("SHIFT + Print", hl.dsp.exec_cmd("grimblast copysave output"))
+
+for _, direction in ipairs({ "left", "right", "up", "down" }) do
+    key("SUPER + " .. direction, hl.dsp.focus({ direction = direction }))
+    key("SUPER + SHIFT + " .. direction, hl.dsp.window.move({ direction = direction }))
+end
+for i = 1, 9 do
+    key("SUPER + " .. i, hl.dsp.focus({ workspace = i }))
+    key("SUPER + SHIFT + " .. i, hl.dsp.window.move({ workspace = i }))
+end
+key("SUPER + Page_Down", hl.dsp.focus({ workspace = "e+1" }))
+key("SUPER + Page_Up", hl.dsp.focus({ workspace = "e-1" }))
+key("SUPER + mouse_down", hl.dsp.focus({ workspace = "e+1" }))
+key("SUPER + mouse_up", hl.dsp.focus({ workspace = "e-1" }))
+key("SUPER + mouse:272", hl.dsp.window.drag(), { mouse = true })
+key("SUPER + mouse:273", hl.dsp.window.resize(), { mouse = true })
+
+local media = { locked = true, repeating = true }
+key("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), media)
+key("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"), media)
+key("XF86AudioMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"), { locked = true })
+key("XF86AudioPlay", hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
+key("XF86AudioNext", hl.dsp.exec_cmd("playerctl next"), { locked = true })
+key("XF86AudioPrev", hl.dsp.exec_cmd("playerctl previous"), { locked = true })

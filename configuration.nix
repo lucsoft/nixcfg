@@ -123,6 +123,7 @@ in
   imports = [
     ./hardware-configuration.nix
     ./power.nix
+    ./hyprland/system.nix
   ];
 
   boot.loader.systemd-boot.enable = true;

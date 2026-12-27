@@ -31,6 +31,11 @@ let
   # Wallpaper Engine video wallpapers, decoded in the Shell; `gi://WpeBg`.
   wpebg = pkgs.callPackage ./wpebg { skwdPin = sources.skwd-paper; };
 
+  # The Hyprland session (hyprland/): its Liquid Glass plugin, and the scene
+  # renderer behind wpebg, which draws there without the GNOME extension.
+  hyprglass = pkgs.callPackage ./hyprland/hyprglass.nix { src = sources.hyprglass; };
+  skwd-paper = pkgs.callPackage ./wpebg/skwd-paper.nix { skwdPin = sources.skwd-paper; };
+
   epic-games-launcher = pkgs.callPackage ./epic-games-launcher { };
 
   ardia = pkgs.callPackage ./ardia { ardiaPin = sources.ardia; };
@@ -160,7 +165,10 @@ let
 in
 
 {
-  imports = [ rex.homeManagerModules.default ];
+  imports = [
+    rex.homeManagerModules.default
+    (import ./hyprland/home.nix { inherit lib pkgs hyprglass skwd-paper; })
+  ];
 
   home.username = "lucsoft";
   home.homeDirectory = "/home/lucsoft";

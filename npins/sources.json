@@ -42,6 +42,22 @@
       "url": "https://github.com/nix-community/home-manager/archive/9119e111003c5f7bacaf5c51e554f93d8c32f1f1.tar.gz",
       "hash": "sha256-vJwVuPSAgaguvZVio39P/dAYZvXuGq5iHJxAwUh1TF8="
     },
+    "hyprglass": {
+      "type": "GitRelease",
+      "repository": {
+        "type": "GitHub",
+        "owner": "hyprnux",
+        "repo": "hyprglass"
+      },
+      "pre_releases": false,
+      "version_upper_bound": null,
+      "release_prefix": null,
+      "submodules": false,
+      "version": "v1.3.0",
+      "revision": "11c0dd6a3f8ce7ecfb22471a67931244b24ce367",
+      "url": "https://api.github.com/repos/hyprnux/hyprglass/tarball/refs/tags/v1.3.0",
+      "hash": "sha256-io8Tm/A4i+tY7ayospLF2LNRbu+k1BP/E/YE76xaXEs="
+    },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.11",

@@ -1,0 +1,25 @@
+//@ pragma UseQApplication
+//@ pragma IconTheme Adwaita
+import Quickshell
+import Quickshell.Hyprland
+import Quickshell.Io
+
+ShellRoot {
+    Variants { model: Quickshell.screens; Desktop {} }
+    Variants { model: Quickshell.screens; Backdrop {} }
+    Variants { model: Quickshell.screens; Overlay {} }
+    Variants { model: Quickshell.screens; Bar {} }
+    Toasts {}
+
+    // Bound in hyprland.lua through hl.dsp.global. Super is a release bind, and
+    // Hyprland sends only `released` for those.
+    GlobalShortcut { appid: "glass"; name: "overview"; onReleased: Session.mode ? Session.close() : Session.open("overview") }
+    GlobalShortcut { appid: "glass"; name: "launchpad"; onPressed: Session.toggle("launchpad") }
+    GlobalShortcut { appid: "glass"; name: "spotlight"; onPressed: Session.toggle("spotlight") }
+
+    IpcHandler {
+        target: "shell"
+        function open(mode: string, text: string): void { Session.open(mode, text); }
+        function close(): void { Session.close(); }
+    }
+}

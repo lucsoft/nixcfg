@@ -29,6 +29,7 @@ repo configures graphics — there is no proprietary driver to pull in.
 | `hardware-configuration.nix` | generated hardware scan (filesystems, kernel modules) |
 | `power.nix` | suspend/resume workarounds — transitional, see the file |
 | `wpebg/` | GNOME Shell extension — a Wallpaper Engine video as the desktop background |
+| `hyprland/` | the second desktop: Hyprland with its own shell (bar, overview, Launchpad, Spotlight) in the greeter's glass look |
 | `epic-games-launcher/` | Epic Games Launcher, taken from an open nixpkgs PR until it lands |
 | `ardia/` | the Ardia browser, wrapped from its nightly AppImage |
 | `rounded-blur/` | packaging for the `gi://Blur` library blur-my-shell wants |
@@ -38,7 +39,7 @@ repo configures graphics — there is no proprietary driver to pull in.
 | `openagents/` | the OpenAgents launcher (`agn`) from npm, pointed at agents.xcl.st, plus `openagents-mcp` for Knife |
 | `gnome-shell.css` | the dash outline, loaded over the stock Shell theme |
 | `home.nix` | Home Manager — my packages, dotfiles and user settings |
-| `npins/sources.json` | the pins: nixpkgs, nixpkgs-unstable, home-manager, gnome-rounded-blur, steamos-manager, rex |
+| `npins/sources.json` | the pins: nixpkgs, nixpkgs-unstable, home-manager, gnome-rounded-blur, steamos-manager, rex, hyprglass |
 
 `npins/default.nix` is generated — never edit it by hand.
 

@@ -104,6 +104,11 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   speaks skwd-paper's internal Plasma frame protocol
   (`wpebg/lib/src/wpebg-skwd.c`), so check a scene still draws after
   moving the pin.
+- **`hyprglass`** — the Liquid Glass plugin of the Hyprland session, which no
+  channel carries. `hyprland/hyprglass.nix` builds it against the pinned
+  Hyprland, and a Hyprland plugin only loads into the exact version it was
+  built for, so when a nixpkgs update moves Hyprland, check that upstream has
+  a release for it.
 
 `nix.nixPath` in `configuration.nix` aims `<nixpkgs>` at the same pin, because
 that path is what standalone Home Manager builds against.
@@ -165,6 +170,13 @@ extension. Its `gi://WpeBg` typelib reaches the Shell through
 environment.d reads at login. Its `meson.build` names `libmutter-51` so
 the build fails when the required Mutter ABI is unavailable. The extension
 declares supported Shell versions in `metadata.json`.
+
+Hyprland is the second desktop, and GNOME stays the default. "Switch Desktop"
+(`switch-desktop`) writes the choice to `~/.local/state/desktop-session` and
+logs out; the greeter's session command in `hyprland/system.nix` reads it. A
+Hyprland that exits within 20 s deletes the file, so the next login is GNOME.
+Its config is Lua (`hyprland/hyprland.lua`): Hyprland 0.57 dropped the old
+format. Web wallpapers do not work there, only scenes and videos.
 
 `--file` matters: without it `nixos-rebuild` falls back to
 `/etc/nixos/configuration.nix`, which is not this repo.
