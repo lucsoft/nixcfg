@@ -143,6 +143,10 @@ for i = 1, 9 do
     key("SUPER + " .. i, hl.dsp.focus({ workspace = i }))
     key("SUPER + SHIFT + " .. i, hl.dsp.window.move({ workspace = i }))
 end
+-- The scratchpad, over whatever is open. Empty, it starts with a terminal.
+hl.workspace_rule({ workspace = "special:scratchpad", on_created_empty = "kgx" })
+key("SUPER + S", hl.dsp.workspace.toggle_special("scratchpad"))
+key("SUPER + SHIFT + S", hl.dsp.window.move({ workspace = "special:scratchpad" }))
 key("SUPER + Page_Down", hl.dsp.focus({ workspace = "e+1" }))
 key("SUPER + Page_Up", hl.dsp.focus({ workspace = "e-1" }))
 key("SUPER + mouse_down", hl.dsp.focus({ workspace = "e+1" }))

@@ -9,7 +9,7 @@ Item {
     required property var monitor
     readonly property var workspace: monitor?.activeWorkspace
     readonly property var windows: workspace?.toplevels.values.filter(window => window.wayland) ?? []
-    readonly property var spaces: Hyprland.workspaces.values
+    readonly property var spaces: Hyprland.workspaces.values.filter(space => space.id > 0)
         .filter(space => space.id > 0 && space.monitor === monitor)
         .sort((a, b) => a.id - b.id)
     readonly property real aspect: width / Math.max(1, height)
