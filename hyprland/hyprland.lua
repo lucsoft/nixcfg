@@ -136,6 +136,7 @@ key("SUPER + V", hl.dsp.window.float({ action = "toggle" }))
 key("SUPER + J", hl.dsp.layout("togglesplit"))
 key("ALT + Tab", hl.dsp.window.cycle_next())
 key("Print", hl.dsp.exec_cmd("grimblast --freeze copysave area"))
+key("SUPER + SHIFT + D", hl.dsp.exec_cmd("grimblast --freeze copysave area"))
 key("SHIFT + Print", hl.dsp.exec_cmd("grimblast copysave output"))
 
 for _, direction in ipairs({ "left", "right", "up", "down" }) do
