@@ -84,6 +84,7 @@ if hl.plugin.hyprglass then
     hg.layer("glass-bar", { preset = "greeter" })
     hg.layer("glass-overlay", { preset = "sheet" })
     hg.layer("glass-toasts", { preset = "sheet" })
+    hg.layer("glass-volume", { preset = "sheet" })
     hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha" })
 end
 
@@ -159,6 +160,9 @@ key("SUPER + mouse:272", hl.dsp.window.drag(), { mouse = true })
 key("SUPER + mouse:273", hl.dsp.window.resize(), { mouse = true })
 
 local media = { locked = true, repeating = true }
+for _, name in ipairs({ "RaiseVolume", "LowerVolume", "Mute" }) do
+    key("XF86Audio" .. name, hl.dsp.global("glass:volume"), { locked = true })
+end
 key("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), media)
 key("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"), media)
 key("XF86AudioMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"), { locked = true })

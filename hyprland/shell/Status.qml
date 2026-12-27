@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Networking
-import Quickshell.Services.Pipewire
 import Quickshell.Services.SystemTray
 import Quickshell.Widgets
 
@@ -10,11 +9,8 @@ import Quickshell.Widgets
 RowLayout {
     id: root
     required property var window
-    readonly property var sink: Pipewire.defaultAudioSink
-    readonly property real volume: sink?.audio?.muted ? 0 : (sink?.audio?.volume ?? 0)
 
     spacing: 14
-    PwObjectTracker { objects: [root.sink] }
 
     Repeater {
         model: SystemTray.items
@@ -44,13 +40,7 @@ RowLayout {
         implicitWidth: 16
         implicitHeight: 16
         onClicked: Session.run(["gnome-control-center", "sound"])
-        onWheel: event => {
-            if (root.sink?.audio)
-                root.sink.audio.volume = Math.max(0, Math.min(1, root.sink.audio.volume + Math.sign(event.angleDelta.y) * 0.05));
-        }
-        Symbol {
-            name: root.volume === 0 ? "audio-volume-muted-symbolic" : root.volume < 0.34 ? "audio-volume-low-symbolic"
-                : root.volume < 0.67 ? "audio-volume-medium-symbolic" : "audio-volume-high-symbolic"
-        }
+        onWheel: event => Audio.step(Math.sign(event.angleDelta.y) * 0.05)
+        Symbol { name: Audio.icon }
     }
 }

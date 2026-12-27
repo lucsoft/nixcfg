@@ -10,12 +10,15 @@ ShellRoot {
     Variants { model: Quickshell.screens; Overlay {} }
     Variants { model: Quickshell.screens; Bar {} }
     Toasts {}
+    VolumePopup { id: volume }
 
     // Bound in hyprland.lua through hl.dsp.global. Super is a release bind, and
     // Hyprland sends only `released` for those.
     GlobalShortcut { appid: "glass"; name: "overview"; onReleased: Session.mode ? Session.close() : Session.open("overview") }
     GlobalShortcut { appid: "glass"; name: "launchpad"; onPressed: Session.toggle("launchpad") }
     GlobalShortcut { appid: "glass"; name: "spotlight"; onPressed: Session.toggle("spotlight") }
+    // The keys show it too, since at either end they change nothing.
+    GlobalShortcut { appid: "glass"; name: "volume"; onPressed: volume.show() }
 
     IpcHandler {
         target: "shell"
