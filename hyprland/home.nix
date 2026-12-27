@@ -26,17 +26,23 @@ let
     text = builtins.readFile ./wallpaper.sh;
   };
 
-  # Picks the desktop for the next login and ends this one.
+  # Preselects the other desktop in the greeter and ends this one. A plain
+  # display manager remembers the choice itself.
   switch-desktop = pkgs.writeShellApplication {
     name = "switch-desktop";
     text = ''
-      choice=''${XDG_STATE_HOME:-$HOME/.local/state}/desktop-session
-      mkdir -p "$(dirname "$choice")"
+      last=/var/lib/liquid-greeter/session/last
+      preselect() {
+        [ -d "$(dirname "$last")" ] || return 0
+        # The greeter owns the file it wrote, so replace it.
+        echo "$1" > "$last.new"
+        mv -f "$last.new" "$last"
+      }
       if [ "''${XDG_CURRENT_DESKTOP:-}" = Hyprland ]; then
-        echo gnome > "$choice"
+        preselect default
         exec uwsm stop
       fi
-      echo hyprland > "$choice"
+      preselect hyprland
       exec gnome-session-quit --logout
     '';
   };
