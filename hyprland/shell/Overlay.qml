@@ -20,6 +20,16 @@ PanelWindow {
         function onActiveWorkspaceChanged(): void { if (Session.mode) root.hold(); }
     }
 
+    // Moving the focused window away hands the keyboard to the next one.
+    Connections {
+        target: Hyprland
+        function onRawEvent(event: HyprlandEvent): void {
+            if (!Session.mode || event.name !== "movewindowv2") return;
+            Hyprland.refreshToplevels();
+            root.hold();
+        }
+    }
+
     screen: modelData
     WlrLayershell.namespace: "glass-overlay"
     WlrLayershell.layer: WlrLayer.Overlay

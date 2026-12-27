@@ -1,6 +1,6 @@
 import QtQuick
+import Quickshell
 import Quickshell.Hyprland
-import Quickshell.Wayland
 import Quickshell.Widgets
 
 // Workspaces on top, the windows of the current one in the middle, all live.
@@ -59,6 +59,50 @@ Item {
         return best.boxes;
     }
 
+    // The window being dragged. It hangs on the pointer as a small picture, and
+    // flies from there to wherever its workspace shows it.
+    property var carried: null
+    property point pointer
+    property point grab
+    property rect home
+    property real lifted: 0
+    Behavior on lifted { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    onLiftedChanged: if (lifted === 0) carried = null
+    readonly property var target: carried && !landing.running && lifted > 0 ? targetAt(pointer) : null
+
+    function targetAt(at: point): var {
+        for (let i = 0; i < spaceTiles.count; i++) {
+            const tile = spaceTiles.itemAt(i);
+            if (tile?.contains(tile.mapFromItem(root, at))) return tile.modelData;
+        }
+        if (plus.contains(plus.mapFromItem(root, at))) return plus;
+        return at.y > stage.y ? workspace : null;
+    }
+    function lift(item: Item, at: point): void {
+        landing.stop();
+        home = item.mapToItem(root, 0, 0, item.width, item.height);
+        grab = Qt.point(at.x / item.width, at.y / item.height);
+        carried = item.toplevel;
+        lifted = 1;
+    }
+    function drop(): void {
+        const to = target;
+        if (!to || to === carried.workspace) { settle(); return; }
+        const name = to === plus ? '"emptynm"' : to.id;
+        Session.dispatch(`hl.dsp.window.move({ workspace = ${name}, follow = false, window = "address:0x${carried.address}" })`);
+        landing.start();
+    }
+    function settle(): void {
+        const items = [];
+        for (let i = 0; i < tiles.count; i++) items.push(tiles.itemAt(i));
+        for (let i = 0; i < spaceTiles.count; i++) items.push(...spaceTiles.itemAt(i).grips());
+        const item = items.find(item => item?.toplevel === carried);
+        if (item) home = item.mapToItem(root, 0, 0, item.width, item.height);
+        lifted = 0;
+    }
+    // Hyprland needs a moment to move the window and tell its new place.
+    Timer { id: landing; interval: 120; onTriggered: root.settle() }
+
     function mix(from: real, to: real): real { return from + (to - from) * Session.progress; }
 
     Row {
@@ -67,7 +111,8 @@ Item {
         transform: Translate { y: root.mix(-220, 0) }
         spacing: 16
         Repeater {
-            model: root.spaces
+            id: spaceTiles
+            model: ScriptModel { values: root.spaces }
             delegate: Rectangle {
                 id: tile
                 required property var modelData
@@ -77,10 +122,15 @@ Item {
                 width: height * root.aspect
                 radius: 16
                 color: Theme.glass
-                border { width: current ? 2 : 0; color: Qt.rgba(1, 1, 1, 0.75) }
+                border { width: aimed ? 3 : current ? 2 : 0; color: Qt.rgba(1, 1, 1, aimed ? 1 : 0.75) }
+                readonly property bool aimed: root.target === modelData && root.carried.workspace !== modelData
+                function pick(): void { if (current) Session.close(); else modelData.activate(); }
+                function grips(): var { return Array.from({ length: previews.count }, (_, i) => previews.itemAt(i)?.grip); }
 
+                MouseArea { anchors.fill: parent; onClicked: tile.pick() }
                 Repeater {
-                    model: tile.modelData.toplevels.values.filter(window => window.wayland)
+                    id: previews
+                    model: ScriptModel { values: tile.modelData.toplevels.values.filter(window => window.wayland) }
                     delegate: ClippingRectangle {
                         id: preview
                         required property var modelData
@@ -92,15 +142,19 @@ Item {
                         height: size[1] * tile.factor * 0.92
                         radius: 5
                         color: "transparent"
-                        ScreencopyView { anchors.fill: parent; captureSource: preview.modelData.wayland; live: true }
+                        opacity: grip.carried ? 0 : 1
+                        readonly property alias grip: grip
+                        Picture { anchors.fill: parent; source: preview.modelData.wayland }
+                        Grip { id: grip; anchors.fill: parent; toplevel: preview.modelData; overview: root; onPicked: tile.pick() }
                     }
                 }
-                MouseArea { anchors.fill: parent; onClicked: { tile.modelData.activate(); if (tile.current) Session.close(); } }
             }
         }
         Rectangle {
+            id: plus
             width: 56; height: 128; radius: 16
             color: Theme.glass
+            border { width: root.target === plus ? 3 : 0; color: "white" }
             Symbol { anchors.centerIn: parent; name: "list-add-symbolic"; size: 18 }
             MouseArea {
                 anchors.fill: parent
@@ -115,12 +169,14 @@ Item {
 
         Repeater {
             id: tiles
-            model: root.windows
-            delegate: MouseArea {
+            model: ScriptModel { values: root.windows }
+            delegate: Grip {
                 id: window
                 required property var modelData
-                required property int index
-                readonly property var box: root.layout[index] ?? { x: 0, y: 0, width: 0, height: 0 }
+                toplevel: modelData
+                overview: root
+                opacity: carried ? 0 : 1
+                readonly property var box: root.layout[root.windows.indexOf(modelData)] ?? { x: 0, y: 0, width: 0, height: 0 }
                 readonly property var info: modelData.lastIpcObject
                 // Where the window really is, seen from the stage.
                 readonly property var from: info?.at && info?.size ? {
@@ -129,11 +185,15 @@ Item {
                 } : box
                 x: root.mix(from.x, box.x); y: root.mix(from.y, box.y)
                 width: root.mix(from.width, box.width); height: root.mix(from.height, box.height)
+                // The others close the gap when one is dragged away.
+                Behavior on x { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on y { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on width { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on height { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
                 z: (info?.floating ? 1000 : 0) - (info?.focusHistoryID ?? 0)
                 hoverEnabled: true
-                acceptedButtons: Qt.LeftButton | Qt.MiddleButton
-                onClicked: event => {
-                    if (event.button === Qt.MiddleButton) { modelData.wayland.close(); return; }
+                onPicked: button => {
+                    if (button === Qt.MiddleButton) { modelData.wayland.close(); return; }
                     modelData.wayland.activate();
                     Session.close();
                 }
@@ -142,7 +202,7 @@ Item {
                     anchors.fill: parent
                     radius: 14
                     color: "transparent"
-                    ScreencopyView { id: picture; anchors.fill: parent; captureSource: window.modelData.wayland; live: true; onHasContentChanged: root.check() }
+                    Picture { id: picture; anchors.fill: parent; source: window.modelData.wayland; onHasContentChanged: root.check() }
                 }
                 readonly property bool drawn: picture.hasContent
                 Rectangle {
@@ -173,6 +233,23 @@ Item {
         Session.ready = true;
     }
     Component.onCompleted: check()
+
+    ClippingRectangle {
+        id: ghost
+        readonly property var size: root.carried?.lastIpcObject?.size ?? [0, 0]
+        property real factor: root.pointer.y < strip.y + strip.height ? 128 / Math.max(1, root.height) : 0.22
+        Behavior on factor { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+        function blend(from: real, to: real): real { return from + (to - from) * root.lifted; }
+        visible: root.carried !== null
+        width: blend(root.home.width, size[0] * factor)
+        height: blend(root.home.height, size[1] * factor)
+        x: blend(root.home.x, root.pointer.x - root.grab.x * size[0] * factor)
+        y: blend(root.home.y, root.pointer.y - root.grab.y * size[1] * factor)
+        z: 1
+        radius: 8
+        color: "transparent"
+        Picture { anchors.fill: parent; source: root.carried?.wayland ?? null }
+    }
 
     Dock { transform: Translate { y: root.mix(140, 0) } anchors { bottom: parent.bottom; bottomMargin: 26; horizontalCenter: parent.horizontalCenter } }
 }
