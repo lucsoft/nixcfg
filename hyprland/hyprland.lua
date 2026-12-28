@@ -91,7 +91,8 @@ if hl.plugin.hyprglass then
 end
 
 hl.layer_rule({ match = { namespace = "glass-backdrop" }, order = 1 })
-hl.layer_rule({ match = { namespace = "glass-bar" }, no_anim = true })
+-- Last is on top: above the overlay, which would take the clicks.
+hl.layer_rule({ match = { namespace = "glass-bar" }, order = -1, no_anim = true })
 
 -- Games ----------------------------------------------------------------------
 

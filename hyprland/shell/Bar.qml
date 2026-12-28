@@ -23,7 +23,13 @@ PanelWindow {
     implicitHeight: 64
     color: "transparent"
     visible: shown || strip.y > -implicitHeight
-    mask: Region { regions: [Region { item: left }, Region { item: right }] }
+    // Not `item: left`: that misses the strip sliding in, and stays off screen.
+    mask: Region {
+        regions: [
+            Region { x: left.x; y: left.y; width: left.width; height: left.height },
+            Region { x: right.x; y: right.y; width: right.width; height: right.height }
+        ]
+    }
 
     Item {
         id: strip
