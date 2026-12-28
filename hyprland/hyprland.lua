@@ -11,7 +11,10 @@ hl.env("XCURSOR_THEME", "Adwaita")
 hl.env("XCURSOR_SIZE", "24")
 
 hl.config({
-    general = { gaps_in = 5, gaps_out = 10, border_size = 0, layout = "dwindle", resize_on_border = true },
+    general = {
+        gaps_in = 5, gaps_out = 10, border_size = 1, layout = "dwindle", resize_on_border = true,
+        col = { active_border = "rgba(ffffff8c)", inactive_border = "rgba(00000000)" },
+    },
     decoration = {
         rounding = 14,
         rounding_power = 2.4,
