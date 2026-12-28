@@ -47,12 +47,13 @@ PanelWindow {
         anchors.fill: parent
         active: root.visible
         focus: true
-        sourceComponent: Session.shown === "launchpad" ? launchpad : Session.shown === "spotlight" ? spotlight : overview
+        sourceComponent: Session.shown === "launchpad" ? launchpad : Session.shown === "spotlight" ? spotlight : Session.shown === "control" ? control : overview
         opacity: Session.shown === "overview" ? 1 : Session.prepared ? 0 : Session.progress
         scale: Session.shown === "launchpad" ? 1.08 - 0.08 * Session.progress : 1
     }
     Component { id: launchpad; Launchpad {} }
     Component { id: spotlight; Spotlight {} }
+    Component { id: control; Control {} }
     Component {
         id: overview
         Overview {

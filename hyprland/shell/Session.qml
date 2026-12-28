@@ -7,7 +7,7 @@ import Quickshell.Hyprland
 Singleton {
     id: root
 
-    // "", "overview", "launchpad" or "spotlight"
+    // "", "overview", "launchpad", "spotlight" or "control"
     property string mode: ""
     property string query: ""
     // What is on screen: the overview stays until its windows are back in place.
@@ -50,5 +50,7 @@ Singleton {
     function run(command: var): void {
         Quickshell.execDetached(["systemd-run", "--user", "--scope", "--collect", "--quiet", "--", ...command]);
     }
+    // GNOME's settings refuse to start anywhere else.
+    function settings(panel: string): void { run(["env", "XDG_CURRENT_DESKTOP=GNOME", "gnome-control-center", ...(panel ? [panel] : [])]); }
     function dispatch(lua: string): void { Hyprland.dispatch(lua); }
 }

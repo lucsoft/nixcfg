@@ -129,6 +129,7 @@ key("Super_L", hl.dsp.global("glass:overview"), { release = true })
 key("Super_L", hl.dsp.global("glass:prepare"), { non_consuming = true })
 key("SUPER + space", hl.dsp.global("glass:spotlight"))
 key("SUPER + A", hl.dsp.global("glass:launchpad"))
+key("SUPER + N", hl.dsp.global("glass:control"))
 
 key("SUPER + Return", hl.dsp.exec_cmd("kgx"))
 key("SUPER + E", hl.dsp.exec_cmd("nautilus --new-window"))

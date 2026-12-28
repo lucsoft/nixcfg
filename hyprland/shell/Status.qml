@@ -5,7 +5,7 @@ import Quickshell.Networking
 import Quickshell.Services.SystemTray
 import Quickshell.Widgets
 
-// Tray, network and volume on the right of the menu bar.
+// Tray, network, volume and notifications on the right of the menu bar.
 RowLayout {
     id: root
     required property var window
@@ -36,11 +36,9 @@ RowLayout {
         name: up.some(device => device.type === DeviceType.Wired) ? "network-wired-symbolic"
             : up.length ? "network-wireless-signal-excellent-symbolic" : "network-offline-symbolic"
     }
-    MouseArea {
-        implicitWidth: 16
-        implicitHeight: 16
-        onClicked: Session.run(["gnome-control-center", "sound"])
-        onWheel: event => Audio.step(Math.sign(event.angleDelta.y) * 0.05)
-        Symbol { name: Audio.icon }
+    Symbol { name: Audio.icon }
+    Symbol {
+        visible: Notices.quiet || Notices.unseen
+        name: Notices.quiet ? "notifications-disabled-symbolic" : "preferences-system-notifications-symbolic"
     }
 }

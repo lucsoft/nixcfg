@@ -13,6 +13,7 @@ Singleton {
     // threshold, so this fill is what marks a surface as glass.
     readonly property color glass: Qt.rgba(0.08, 0.08, 0.08, 0.22)
     readonly property color card: Qt.rgba(0.08, 0.08, 0.08, 0.26)
+    readonly property color raised: Qt.rgba(0.36, 0.36, 0.36, 0.32)
 
     readonly property bool german: Qt.locale().name.startsWith("de")
     function tr(en: string, de: string): string { return german ? de : en }

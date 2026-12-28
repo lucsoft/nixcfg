@@ -21,6 +21,7 @@ ShellRoot {
     Timer { running: true; interval: 1500; onTriggered: Session.prepare() }
     GlobalShortcut { appid: "glass"; name: "launchpad"; onPressed: Session.toggle("launchpad") }
     GlobalShortcut { appid: "glass"; name: "spotlight"; onPressed: Session.toggle("spotlight") }
+    GlobalShortcut { appid: "glass"; name: "control"; onPressed: Session.toggle("control") }
     // The keys show it too, since at either end they change nothing.
     GlobalShortcut { appid: "glass"; name: "volume"; onPressed: volume.show() }
 

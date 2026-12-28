@@ -12,7 +12,7 @@ PanelWindow {
     readonly property var monitor: Hyprland.monitorFor(modelData)
     readonly property var workspace: monitor?.activeWorkspace
     readonly property bool empty: (workspace?.toplevels.values.length ?? 0) === 0
-    readonly property bool overlay: Session.mode === "overview" || Session.mode === "launchpad"
+    readonly property bool overlay: ["overview", "launchpad", "control"].includes(Session.mode)
     readonly property bool shown: empty || (overlay && monitor === Session.monitor)
 
     screen: modelData
@@ -75,6 +75,11 @@ PanelWindow {
             height: 38
             radius: height / 2
 
+            MouseArea {
+                anchors.fill: parent
+                onClicked: Session.toggle("control")
+                onWheel: event => Audio.step(Math.sign(event.angleDelta.y) * 0.05)
+            }
             RowLayout {
                 id: rightRow
                 anchors.centerIn: parent

@@ -32,7 +32,9 @@ Singleton {
         return all.length ? DesktopEntries.heuristicLookup(appId ?? "") : null;
     }
     function launch(entry: var): void {
-        if (entry.runInTerminal)
+        if (entry.id === "org.gnome.Settings")
+            Session.settings("");
+        else if (entry.runInTerminal)
             Session.run(["kgx", "--", ...entry.command]);
         else
             Session.run(entry.command);

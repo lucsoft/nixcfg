@@ -7,6 +7,7 @@ import Quickshell.Widgets
 Item {
     property string name
     property int size: 16
+    property color color: Theme.text
 
     implicitWidth: size
     implicitHeight: size
@@ -22,6 +23,6 @@ Item {
         source: image
         brightness: 1
         colorization: 1
-        colorizationColor: Theme.text
+        colorizationColor: parent.color
     }
 }
