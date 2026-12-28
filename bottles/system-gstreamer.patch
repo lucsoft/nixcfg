@@ -1,0 +1,16 @@
+diff --git a/bottles/backend/wine/winecommand.py b/bottles/backend/wine/winecommand.py
+--- a/bottles/backend/wine/winecommand.py
++++ b/bottles/backend/wine/winecommand.py
+@@ -711,6 +711,12 @@
+                 if len(gst_env_path) > 0:
+                     env.add("GST_PLUGIN_SYSTEM_PATH", ":".join(gst_env_path), override=True)
+ 
++        # "Limit System Environment" drops the FHS env's plugin path, and without
++        # it Wine finds no decoders at all. A runner's own GStreamer wins.
++        gst_system_path = os.environ.get("GST_PLUGIN_SYSTEM_PATH_1_0")
++        if gst_system_path and not clean_env and not env.has("GST_PLUGIN_SYSTEM_PATH"):
++            env.add("GST_PLUGIN_SYSTEM_PATH_1_0", gst_system_path)
++
+         # DXVK environment variables
+         if params.dxvk and not return_steam_env:
+             env.add("WINE_LARGE_ADDRESS_AWARE", "1")

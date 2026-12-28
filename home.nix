@@ -201,9 +201,13 @@ in
     # unstable until bottles v67 is stable
     (unstable.bottles.override {
       removeWarningPopup = true;
-      # Adds "Import Lutris Installer…" to a bottle's Installers page.
+      # Adds "Import Lutris Installer…" to a bottle's Installers page, and keeps
+      # GStreamer's plugin path, without which games find no MP3 decoder.
       bottles-unwrapped = unstable.bottles-unwrapped.overrideAttrs (old: {
-        patches = old.patches ++ [ ./bottles/lutris-import.patch ];
+        patches = old.patches ++ [
+          ./bottles/lutris-import.patch
+          ./bottles/system-gstreamer.patch
+        ];
       });
       # extract needs innoextract for GOG setups (unar for the old ones, whose
       # .bin parts are RAR archives), unshield + p7zip for
