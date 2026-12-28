@@ -205,10 +205,11 @@ in
       bottles-unwrapped = unstable.bottles-unwrapped.overrideAttrs (old: {
         patches = old.patches ++ [ ./bottles/lutris-import.patch ];
       });
-      # extract needs innoextract for GOG setups, unshield + p7zip for
+      # extract needs innoextract for GOG setups (unar for the old ones, whose
+      # .bin parts are RAR archives), unshield + p7zip for
       # InstallShield cabs on disc images; winetricks covers the
       # verbs Bottles has no dependency for.
-      extraPkgs = pkgs: [ pkgs.innoextract pkgs.unshield pkgs.p7zip pkgs.winetricks ];
+      extraPkgs = pkgs: [ pkgs.innoextract pkgs.unar pkgs.unshield pkgs.p7zip pkgs.winetricks ];
     })
 
     (lutris.override {
@@ -219,6 +220,7 @@ in
 
         vulkan-tools
         unshield p7zip # InstallShield cabs on disc images (gta4.yaml)
+        unar           # old GOG setups with RAR .bin parts
       ];
 
       extraLibraries = pkgs: with pkgs; [ gamemode ];
