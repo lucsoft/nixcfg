@@ -8,55 +8,37 @@ Item {
     id: root
     required property var monitor
     readonly property var workspace: monitor?.activeWorkspace
-    readonly property var windows: workspace?.toplevels.values.filter(window => window.wayland) ?? []
     readonly property var spaces: Hyprland.workspaces.values
         .filter(space => space.id > 0 && space.monitor === monitor)
         .sort((a, b) => a.id - b.id)
     readonly property real aspect: width / Math.max(1, height)
 
-    // Rows of equal height, each window at its own aspect ratio; the row count
-    // that leaves the windows largest wins. Neighbours stay neighbours, so that
-    // no window crosses another on its way.
-    readonly property var layout: {
-        const gap = 36, area = stage, best = { height: 0, boxes: [] };
-        const ratio = i => {
-            const size = windows[i].lastIpcObject?.size;
-            return size && size[1] > 0 ? size[0] / size[1] : 16 / 10;
-        };
-        const middle = (i, axis) => {
-            const info = windows[i].lastIpcObject;
-            return info?.at && info?.size ? info.at[axis] + info.size[axis] / 2 : 0;
-        };
-        const byHeight = windows.map((_, i) => i).sort((a, b) => middle(a, 1) - middle(b, 1) || middle(a, 0) - middle(b, 0));
-        for (let rows = 1; rows <= Math.min(3, windows.length); rows++) {
-            const perRow = Math.ceil(windows.length / rows), lines = [];
-            for (let i = 0; i < windows.length; i += perRow)
-                lines.push(byHeight.slice(i, i + perRow).sort((a, b) => middle(a, 0) - middle(b, 0)));
-            let height = (area.height - gap * (lines.length - 1)) / lines.length;
-            for (const line of lines)
-                height = Math.min(height, (area.width - gap * (line.length - 1)) / line.reduce((sum, i) => sum + ratio(i), 0));
-            height = Math.min(height, area.height * 0.8);
-            if (height <= best.height) continue;
-            best.height = height;
-            best.boxes = [];
-            const top = (area.height - height * lines.length - gap * (lines.length - 1)) / 2;
-            lines.forEach((line, row) => {
-                let x = (area.width - line.reduce((sum, i) => sum + ratio(i) * height, 0) - gap * (line.length - 1)) / 2;
-                for (const i of line) {
-                    const r = ratio(i);
-                    const box = { x, y: top + row * (height + gap), width: r * height, height };
-                    // Never larger than the window is.
-                    const real = windows[i].lastIpcObject?.size?.[1] ?? height;
-                    const shrink = Math.min(1, real / height);
-                    best.boxes[i] = {
-                        x: box.x + box.width * (1 - shrink) / 2, y: box.y + height * (1 - shrink) / 2,
-                        width: box.width * shrink, height: height * shrink,
-                    };
-                    x += r * height + gap;
-                }
-            });
-        }
-        return best.boxes;
+    // Switching the workspace moves the old one's windows out and the new one's
+    // in, as Hyprland does. Counted in screens: `slide` is where the current
+    // page is, and the page being left is `side` before it.
+    property var current: null
+    property var leaving: null
+    property int side: 0
+    property real slide: 0
+    property Item page: null
+    onPageChanged: check()
+    onWorkspaceChanged: {
+        const from = current;
+        current = workspace;
+        if (!from || !workspace || Session.progress === 0) return;
+        glide.stop();
+        leaving = from;
+        side = workspace.id > from.id ? 1 : -1;
+        slide += side;
+        // Once the new page has its pictures, or it would come in empty.
+        patience.restart();
+    }
+    Timer { id: patience; interval: 120; onTriggered: glide.start() }
+    NumberAnimation {
+        id: glide
+        target: root; property: "slide"; to: 0
+        duration: 320; easing.type: Easing.OutCubic
+        onFinished: root.leaving = null
     }
 
     // The window being dragged. It hangs on the pointer as a small picture, and
@@ -94,7 +76,7 @@ Item {
     }
     function settle(): void {
         const items = [];
-        for (let i = 0; i < tiles.count; i++) items.push(tiles.itemAt(i));
+        if (page) items.push(...page.grips());
         for (let i = 0; i < spaceTiles.count; i++) items.push(...spaceTiles.itemAt(i).grips());
         const item = items.find(item => item?.toplevel === carried);
         if (item) home = item.mapToItem(root, 0, 0, item.width, item.height);
@@ -166,15 +148,88 @@ Item {
         anchors { top: strip.bottom; topMargin: 48; bottom: parent.bottom; bottomMargin: 156; left: parent.left; right: parent.right; margins: 120 }
 
         Repeater {
+            id: pages
+            model: ScriptModel { values: root.spaces }
+            delegate: Loader {
+                required property var modelData
+                readonly property bool here: modelData === root.workspace
+                active: here || modelData === root.leaving
+                width: stage.width; height: stage.height
+                x: (here ? root.slide : root.slide - root.side) * root.width
+                sourceComponent: Page { space: modelData }
+                function claim(): void { if (here && item) root.page = item; }
+                onHereChanged: claim()
+                onItemChanged: claim()
+            }
+        }
+    }
+
+    component Page: Item {
+        id: page
+        required property var space
+        readonly property var windows: space.toplevels.values.filter(window => window.wayland)
+        readonly property bool drawn: { for (let i = 0; i < tiles.count; i++) if (!tiles.itemAt(i)?.drawn) return false; return true; }
+        onDrawnChanged: root.check()
+        // Not before its windows have found their places.
+        property bool settled: false
+        Timer { running: true; interval: 50; onTriggered: page.settled = true }
+        function grips(): var { return Array.from({ length: tiles.count }, (_, i) => tiles.itemAt(i)); }
+
+        // Rows of equal height, each window at its own aspect ratio; the row count
+        // that leaves the windows largest wins. Neighbours stay neighbours, so that
+        // no window crosses another on its way.
+        readonly property var layout: {
+            const gap = 36, area = page, best = { height: 0, boxes: [] };
+            const ratio = i => {
+                const size = windows[i].lastIpcObject?.size;
+                return size && size[1] > 0 ? size[0] / size[1] : 16 / 10;
+            };
+            const middle = (i, axis) => {
+                const info = windows[i].lastIpcObject;
+                return info?.at && info?.size ? info.at[axis] + info.size[axis] / 2 : 0;
+            };
+            const byHeight = windows.map((_, i) => i).sort((a, b) => middle(a, 1) - middle(b, 1) || middle(a, 0) - middle(b, 0));
+            for (let rows = 1; rows <= Math.min(3, windows.length); rows++) {
+                const perRow = Math.ceil(windows.length / rows), lines = [];
+                for (let i = 0; i < windows.length; i += perRow)
+                    lines.push(byHeight.slice(i, i + perRow).sort((a, b) => middle(a, 0) - middle(b, 0)));
+                let height = (area.height - gap * (lines.length - 1)) / lines.length;
+                for (const line of lines)
+                    height = Math.min(height, (area.width - gap * (line.length - 1)) / line.reduce((sum, i) => sum + ratio(i), 0));
+                height = Math.min(height, area.height * 0.8);
+                if (height <= best.height) continue;
+                best.height = height;
+                best.boxes = [];
+                const top = (area.height - height * lines.length - gap * (lines.length - 1)) / 2;
+                lines.forEach((line, row) => {
+                    let x = (area.width - line.reduce((sum, i) => sum + ratio(i) * height, 0) - gap * (line.length - 1)) / 2;
+                    for (const i of line) {
+                        const r = ratio(i);
+                        const box = { x, y: top + row * (height + gap), width: r * height, height };
+                        // Never larger than the window is.
+                        const real = windows[i].lastIpcObject?.size?.[1] ?? height;
+                        const shrink = Math.min(1, real / height);
+                        best.boxes[i] = {
+                            x: box.x + box.width * (1 - shrink) / 2, y: box.y + height * (1 - shrink) / 2,
+                            width: box.width * shrink, height: height * shrink,
+                        };
+                        x += r * height + gap;
+                    }
+                });
+            }
+            return best.boxes;
+        }
+
+        Repeater {
             id: tiles
-            model: ScriptModel { values: root.windows }
+            model: ScriptModel { values: page.windows }
             delegate: Grip {
                 id: window
                 required property var modelData
                 toplevel: modelData
                 overview: root
                 opacity: carried ? 0 : 1
-                readonly property var box: root.layout[root.windows.indexOf(modelData)] ?? { x: 0, y: 0, width: 0, height: 0 }
+                readonly property var box: page.layout[page.windows.indexOf(modelData)] ?? { x: 0, y: 0, width: 0, height: 0 }
                 readonly property var info: modelData.lastIpcObject
                 // Where the window really is, seen from the stage.
                 readonly property var from: info?.at && info?.size ? {
@@ -184,10 +239,10 @@ Item {
                 x: root.mix(from.x, box.x); y: root.mix(from.y, box.y)
                 width: root.mix(from.width, box.width); height: root.mix(from.height, box.height)
                 // The others close the gap when one is dragged away.
-                Behavior on x { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
-                Behavior on y { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
-                Behavior on width { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
-                Behavior on height { enabled: Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on x { enabled: page.settled && Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on y { enabled: page.settled && Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on width { enabled: page.settled && Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on height { enabled: page.settled && Session.progress === 1; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
                 z: (info?.floating ? 1000 : 0) - (info?.focusHistoryID ?? 0)
                 hoverEnabled: true
                 onPicked: button => {
@@ -203,7 +258,6 @@ Item {
                     Picture { id: picture; anchors.fill: parent; source: window.modelData.wayland }
                 }
                 readonly property bool drawn: picture.hasContent
-                onDrawnChanged: root.check()
                 Rectangle {
                     anchors { fill: parent; margins: -3 }
                     radius: 17
@@ -227,9 +281,9 @@ Item {
     }
 
     function check(): void {
-        for (let i = 0; i < tiles.count; i++)
-            if (!tiles.itemAt(i)?.drawn) return;
+        if (!page?.drawn) return;
         Session.ready = true;
+        if (patience.running) { patience.stop(); glide.start(); }
     }
     Component.onCompleted: check()
 

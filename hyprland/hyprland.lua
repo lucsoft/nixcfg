@@ -76,7 +76,7 @@ if hl.plugin.hyprglass then
         fresnel_strength = 0.6, bevel_strength = 1.0, bevel_size = 2.2,
     })
     hg.preset("backdrop", {
-        inherits = "clear", xray = true, blur_strength = 2.0, brightness = 0.9, contrast = 1.08, saturation = 1.2,
+        inherits = "clear", xray = true, blur_strength = 0, brightness = 0.9, contrast = 1.08, saturation = 1.2,
         refraction_strength = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
     })
     hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03, mask_feather = 0 })

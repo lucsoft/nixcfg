@@ -4,7 +4,7 @@ import Quickshell.Hyprland
 import Quickshell.Wayland
 
 // A full-screen pane under the overlays. hyprglass draws it with `xray`, so it
-// shows the running wallpaper, softened, and hides the windows.
+// shows the running wallpaper and hides the windows.
 PanelWindow {
     required property var modelData
     // The overview's windows cover the real ones before this hides them.
