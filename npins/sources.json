@@ -9,9 +9,9 @@
       },
       "branch": "main",
       "submodules": false,
-      "revision": "4132577fe46a0d73f86ae6750829335bcb5a460a",
-      "url": "https://github.com/ardia-browser/ardia/archive/4132577fe46a0d73f86ae6750829335bcb5a460a.tar.gz",
-      "hash": "sha256-6ioM0qc1LHl1KgiD1tzNpfuHZPzP4nORWre+J8gdjqg="
+      "revision": "6f6461bc9a3af319ba79bf0cea412f9191d66fbb",
+      "url": "https://github.com/ardia-browser/ardia/archive/6f6461bc9a3af319ba79bf0cea412f9191d66fbb.tar.gz",
+      "hash": "sha256-WeOSLQ9yQr7P/b+DNXH3cWJ27I/ujR+S1w5ER/+LF0k="
     },
     "gnome-rounded-blur": {
       "type": "GitRelease",
@@ -38,9 +38,9 @@
       },
       "branch": "release-26.11",
       "submodules": false,
-      "revision": "9119e111003c5f7bacaf5c51e554f93d8c32f1f1",
-      "url": "https://github.com/nix-community/home-manager/archive/9119e111003c5f7bacaf5c51e554f93d8c32f1f1.tar.gz",
-      "hash": "sha256-vJwVuPSAgaguvZVio39P/dAYZvXuGq5iHJxAwUh1TF8="
+      "revision": "aa0a6b14241f00d344e1a56a9992a61be71b335a",
+      "url": "https://github.com/nix-community/home-manager/archive/aa0a6b14241f00d344e1a56a9992a61be71b335a.tar.gz",
+      "hash": "sha256-XPuF1O8pJPhSQf6oWBFROy2AvwzpNk4UUcANKglFFGI="
     },
     "hyprglass": {
       "type": "GitRelease",
@@ -58,12 +58,25 @@
       "url": "https://api.github.com/repos/hyprnux/hyprglass/tarball/refs/tags/v1.3.0",
       "hash": "sha256-io8Tm/A4i+tY7ayospLF2LNRbu+k1BP/E/YE76xaXEs="
     },
+    "liquid-greeter": {
+      "type": "Git",
+      "repository": {
+        "type": "GitHub",
+        "owner": "lucsoft",
+        "repo": "liquid-greeter"
+      },
+      "branch": "main",
+      "submodules": false,
+      "revision": "b64bf1dd7287b76c612d9ea11352bbc913c02093",
+      "url": "https://github.com/lucsoft/liquid-greeter/archive/b64bf1dd7287b76c612d9ea11352bbc913c02093.tar.gz",
+      "hash": "sha256-3ad/AgwpCF2c8xbgL1DcHOWECa38cZh59hs0JIXa9B8="
+    },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixos-26.11",
       "artifact": "nixexprs.tar.xz",
-      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.3145.278fc0985ac9/nixexprs.tar.xz",
-      "hash": "sha256-OOOkS9mSubA41I+7frMerCJFGCvuxqoJ3x1J+IakMqg="
+      "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.3996.02a9f7a576ed/nixexprs.tar.xz",
+      "hash": "sha256-ZaB88LFhlg4gxD0r8PE9dGAxygc0KcbBe0xFvJL1V+I="
     },
     "nixpkgs-claude-code": {
       "type": "Git",
@@ -83,8 +96,8 @@
       "type": "Channel",
       "name": "nixos-unstable",
       "artifact": "nixexprs.tar.xz",
-      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1143916.23bf3288d87f/nixexprs.tar.xz",
-      "hash": "sha256-vaHcLEvJYSWZxA8JACbMyoInlrige/XJbC8mJBsitds="
+      "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1155246.0a961f2ba865/nixexprs.tar.xz",
+      "hash": "sha256-LNNNUudYrY2Rjkjh9I+2lI4ZL5zYsYkN26Wcy152fX0="
     },
     "rex": {
       "type": "Url",
@@ -103,10 +116,10 @@
       "version_upper_bound": null,
       "release_prefix": null,
       "submodules": false,
-      "version": "v1.0.0-beta.29",
-      "revision": "92202807ba4edc239ef723edeed2026b832bbc62",
-      "url": "https://api.github.com/repos/liixini/skwd-wall/tarball/refs/tags/v1.0.0-beta.29",
-      "hash": "sha256-khO5Onlqfr6Gcii3Fk/n2B8bnQvIlCX9Ky3d2qSTSSY="
+      "version": "v1.0.1",
+      "revision": "6583e6df348e005b3daadc2fccebb83482cd2a44",
+      "url": "https://api.github.com/repos/liixini/skwd-wall/tarball/refs/tags/v1.0.1",
+      "hash": "sha256-cYhV2gWPm8kZeBwfhofKvFhToRyi1jva0DfKPui1E+Y="
     },
     "steamos-manager": {
       "type": "GitRelease",
