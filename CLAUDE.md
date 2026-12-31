@@ -87,10 +87,10 @@ No channels, no flakes. Multiple pins live in `npins/sources.json`:
   because `npins add url` writes `false`.
 - **`ardia`** — the Ardia browser, which no channel carries. Upstream ships
   a flake, but nothing here uses it as one: the pin tracks the `main` branch,
-  and `ardia/default.nix` calls the repo's own `nix/package.nix` with
-  `nix/stable.json`. That file holds the stable version and hash and moves
-  only when a stable release is published, so `npins update ardia` is the
-  whole update. Not a release-tag pin: the tag predates the commit that
+  and `ardia/default.nix` calls the repo's own `packaging/nix/package.nix`
+  with `packaging/nix/stable.json`. That file holds the stable version and
+  hash and moves only when a stable release is published, so
+  `npins update ardia` is the whole update. Not a release-tag pin: the tag predates the commit that
   advances `stable.json`, so it builds the previous release. The package
   builds from the official tarball (patchelf, no FHS env), ships the CLI as
   `ardia-cli`, and its launcher picks Wayland by itself.
