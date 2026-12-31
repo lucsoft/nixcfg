@@ -99,6 +99,8 @@ in
     glass-wallpaper = service "Wallpaper Engine wallpaper for Hyprland" (lib.getExe wallpaper);
     glass-idle = service "Locks the Hyprland session" (lib.getExe pkgs.hypridle);
     glass-polkit = service "Password dialogs for Hyprland" "${pkgs.hyprpolkitagent}/libexec/hyprpolkitagent";
+    # GNOME Settings reports "No Bluetooth Found" without it.
+    glass-rfkill = service "Bluetooth and airplane mode for GNOME Settings" "${pkgs.gnome-settings-daemon}/libexec/gsd-rfkill";
   };
 
   xdg.desktopEntries.switch-desktop = {

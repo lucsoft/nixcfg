@@ -3,7 +3,7 @@
 hl.monitor({ output = "", mode = "highres", position = "auto", scale = 1 })
 
 hl.on("hyprland.start", function()
-    hl.exec_cmd("systemctl --user start glass-shell glass-wallpaper glass-idle glass-polkit")
+    hl.exec_cmd("systemctl --user start glass-shell glass-wallpaper glass-idle glass-polkit glass-rfkill")
 end)
 
 hl.env("NIXOS_OZONE_WL", "1")
