@@ -29,7 +29,7 @@ let
 
   wallpaper = pkgs.writeShellApplication {
     name = "glass-wallpaper";
-    runtimeInputs = [ pkgs.coreutils pkgs.dconf pkgs.libnotify skwd-paper ];
+    runtimeInputs = [ pkgs.coreutils pkgs.dconf pkgs.jq pkgs.libnotify skwd-paper ];
     text = builtins.readFile ./wallpaper.sh;
   };
 

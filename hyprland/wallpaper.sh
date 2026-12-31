@@ -3,16 +3,17 @@
 # the login wallpaper stays.
 key=/de/lucsoft/wpebg/item
 data=${XDG_DATA_HOME:-$HOME/.local/share}
+assets=
 
 for root in "$data/wpebg/steamcmd/wallpaper_engine" "$data/Steam/steamapps/common/wallpaper_engine"; do
   if [ -d "$root/assets" ]; then
-    export SKWD_WE_ASSETS=$root/assets
+    assets=$root/assets
     break
   fi
 done
 
 show() {
-  local item
+  local item kind=video
   item=$(dconf read "$key")
   item=${item#\'}
   item=${item%\'}
@@ -21,8 +22,14 @@ show() {
       [ -r "$item" ] && break
     done
   fi
-  # Web wallpapers need a browser, which skwd-paper is not.
-  skwd-paper-v2 apply ALL "$item" --mute true --transition ||
+  [ -d "$item" ] && kind=we
+  # The assets directory only fits in a manifest, and a policy needs
+  # replace_all. Web wallpapers need a browser, which skwd-paper is not.
+  jq -n --arg kind "$kind" --arg path "$item" --arg assets "$assets" '{
+    assignments: [{ outputs: ["*"], source: { $kind, $path }, mute: true, transition: {} }],
+    replace_all: true
+  } + if $assets == "" then {} else { policy: { scene: { assets_dir: $assets } } } end' |
+    skwd-paper-v2 apply --manifest - ||
     notify-send --icon=preferences-desktop-wallpaper-symbolic "Wallpaper" "Cannot show $(basename "$item") in Hyprland"
 }
 
