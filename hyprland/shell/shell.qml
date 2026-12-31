@@ -10,6 +10,8 @@ ShellRoot {
     Variants { model: Quickshell.screens; Backdrop {} }
     Variants { model: Quickshell.screens; Overlay {} }
     Variants { model: Quickshell.screens; Bar {} }
+    Variants { model: Quickshell.screens; Corner {} }
+    Variants { model: Quickshell.screens; Corner { right: true } }
     Toasts {}
     VolumePopup { id: volume }
 

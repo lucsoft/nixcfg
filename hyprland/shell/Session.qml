@@ -7,7 +7,7 @@ import Quickshell.Hyprland
 Singleton {
     id: root
 
-    // "", "overview", "launchpad", "spotlight" or "control"
+    // "", "overview", "launchpad", "spotlight", "control" or "tray"
     property string mode: ""
     property string query: ""
     // What is on screen: the overview stays until its windows are back in place.
@@ -15,6 +15,25 @@ Singleton {
     onModeChanged: if (mode) shown = mode; else if (shown !== "overview") shown = ""
     onProgressChanged: if (progress === 0 && !mode) shown = ""
     readonly property var monitor: Hyprland.focusedMonitor
+
+    // Whose menu "tray" shows, and where its icon is.
+    property var tray: null
+    property real trayX: 0
+    function menu(item: var, x: real): void {
+        if (mode === "tray" && tray === item) { close(); return; }
+        tray = item;
+        trayX = x;
+        open("tray");
+    }
+
+    // The screen whose menu bar the pointer has called out. It goes a moment
+    // after the pointer has left both the corner and the bar.
+    property var peeking: null
+    Timer { id: leave; interval: 400; onTriggered: root.peeking = null }
+    function peek(screen: var, inside: bool): void {
+        if (inside) { leave.stop(); peeking = screen; }
+        else if (peeking === screen) leave.restart();
+    }
 
     // Runs to 1 while an overlay opens and back to 0 when it closes. The
     // overview waits until it has a picture of every window, so that its

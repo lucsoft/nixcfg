@@ -4,16 +4,17 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
 
-// The menu bar. Only on an empty workspace or with an overlay open, so a
-// window, and a game above all, gets the whole screen.
+// The menu bar. Only on an empty workspace, with an overlay open or with the
+// pointer in the upper right corner, so a window gets the whole screen.
 PanelWindow {
     id: root
     required property var modelData
     readonly property var monitor: Hyprland.monitorFor(modelData)
     readonly property var workspace: monitor?.activeWorkspace
     readonly property bool empty: (workspace?.toplevels.values.length ?? 0) === 0
-    readonly property bool overlay: ["overview", "launchpad", "control"].includes(Session.mode)
-    readonly property bool shown: empty || (overlay && monitor === Session.monitor)
+    readonly property bool overlay: ["overview", "launchpad", "control", "tray"].includes(Session.mode)
+    readonly property bool peeking: Session.peeking === modelData
+    readonly property bool shown: empty || peeking || (overlay && monitor === Session.monitor)
 
     screen: modelData
     WlrLayershell.namespace: "glass-bar"
@@ -24,12 +25,19 @@ PanelWindow {
     color: "transparent"
     visible: shown || strip.y > -implicitHeight
     // Not `item: left`: that misses the strip sliding in, and stays off screen.
+    // Called out by the pointer, it is one strip: on the way to an icon the
+    // pointer must not leave it.
     mask: Region {
+        width: root.peeking && !Session.mode ? root.width : 0
+        height: root.implicitHeight
         regions: [
             Region { x: left.x; y: left.y; width: left.width; height: left.height },
+            Region { x: tray.x; y: tray.y; width: tray.width; height: tray.height },
             Region { x: right.x; y: right.y; width: right.width; height: right.height }
         ]
     }
+
+    HoverHandler { onHoveredChanged: Session.peek(root.modelData, hovered && root.peeking) }
 
     Item {
         id: strip
@@ -74,6 +82,17 @@ PanelWindow {
         }
 
         Glass {
+            id: tray
+            visible: programs.width > 0
+            anchors { right: right.left; rightMargin: 8 }
+            y: 12
+            width: programs.width > 0 ? programs.width + 12 : 0
+            height: 38
+            radius: height / 2
+            Tray { id: programs; anchors.centerIn: parent }
+        }
+
+        Glass {
             id: right
             anchors { right: parent.right; rightMargin: 14 }
             y: 12
@@ -81,8 +100,11 @@ PanelWindow {
             height: 38
             radius: height / 2
 
+            color: area.containsMouse ? Theme.raised : Theme.glass
             MouseArea {
+                id: area
                 anchors.fill: parent
+                hoverEnabled: true
                 onClicked: Session.toggle("control")
                 onWheel: event => Audio.step(Math.sign(event.angleDelta.y) * 0.05)
             }
@@ -90,7 +112,7 @@ PanelWindow {
                 id: rightRow
                 anchors.centerIn: parent
                 spacing: 16
-                Status { window: root }
+                Status {}
                 Label {
                     // The desktop has the big clock already.
                     visible: !root.empty || root.overlay
