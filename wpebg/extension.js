@@ -141,13 +141,14 @@ export default class WpeBgExtension extends Extension {
         const assignment = JSON.stringify({
             outputs: ['wpebg'],
             source: { kind: 'we', path: project.dir },
+            scene: { assets_dir: assets },
             mute: true,
         });
         try {
             return this._stream.start([this._bin('wpebg-scene'), 'present-plasma',
                 '--assignment', assignment, '--stream-size', physical, '--stream-fps', '30',
                 '--stream-fd', '3', '--stream-logical', `${largest.width}x${largest.height}`,
-                '--stream-output', 'wpebg'], [`SKWD_WE_ASSETS=${assets}`]);
+                '--stream-output', 'wpebg'], []);
         } catch (error) {
             console.error(`wpebg: ${project.title} — ${error.message}`);
             return false;

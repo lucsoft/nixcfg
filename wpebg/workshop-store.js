@@ -1057,13 +1057,14 @@ class WorkshopWindow {
         const assignment = JSON.stringify({
             outputs: ['preview'],
             source: { kind: 'we', path: project.dir },
+            scene: { assets_dir: assets },
             mute: true,
         });
         const binary = GLib.canonicalize_filename('../../../../bin/wpebg-scene',
             Gio.File.new_for_uri(import.meta.url).get_parent().get_path());
         scene.start([binary, 'present-plasma', '--assignment', assignment, '--stream-size', size,
             '--stream-fps', '30', '--stream-fd', '3', '--stream-logical', `${width}x${height}`,
-            '--stream-output', 'preview'], [`SKWD_WE_ASSETS=${assets}`]);
+            '--stream-output', 'preview'], []);
         return () => scene.stop();
     }
 

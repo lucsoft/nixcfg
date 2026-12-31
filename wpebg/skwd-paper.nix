@@ -35,7 +35,7 @@ stdenvNoCC.mkDerivation {
 
   src = fetchurl {
     url = "https://github.com/liixini/skwd-wall/releases/download/v${version}/skwd-paper-nixos-x86_64-${version}.tar.gz";
-    hash = "sha256-FOwK6x+BkfPu5MYcULaUnJY2k6mF3K+6wPPPpJjfd+w=";
+    hash = "sha256-UbwYKz2ifBJ10cMgsW6fLOgj6KTu3Y9LZMiuGd126gQ=";
   };
 
   nativeBuildInputs = [ autoPatchelfHook ];
