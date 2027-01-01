@@ -60,7 +60,8 @@ if hl.plugin.hyprglass then
         return { tint_color = 0xffffff00 + tint, brightness = 1.06, contrast = 0.78, saturation = 1.35, adaptive_dim = 0, adaptive_boost = 0.1 }
     end
     local digits = { tint_color = 0xffffff0a, brightness = 1.15, contrast = 1.0, saturation = 1.15, adaptive_dim = 0.22, adaptive_boost = 0 }
-    local backdrop = { brightness = 0.9, contrast = 1.08, saturation = 1.2, vibrancy = 0.15, adaptive_dim = 0.4, adaptive_boost = 0 }
+    -- The plain wallpaper: shell/Backdrop.qml darkens it, bit by bit.
+    local backdrop = { tint_color = 0x00000000, brightness = 1, contrast = 1, saturation = 1, vibrancy = 0, adaptive_dim = 0, adaptive_boost = 0 }
     -- Liquid Greeter's glass: a sharp lens at the rim, a soft face.
     hg.preset("greeter", {
         inherits = "clear",
@@ -96,7 +97,7 @@ if hl.plugin.hyprglass then
         dark = backdrop, light = backdrop,
         refraction_strength = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
     })
-    hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03, mask_feather = 0 })
+    hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.01, mask_feather = 0.05 })
     hg.layer("glass-bar", { preset = "greeter" })
     hg.layer("glass-dock", { preset = "sheet" })
     hg.layer("glass-overlay", { preset = "sheet" })
@@ -104,7 +105,7 @@ if hl.plugin.hyprglass then
     hg.layer("glass-toasts", { preset = "sheet" })
     hg.layer("glass-landing", { preset = "greeter" })
     hg.layer("glass-volume", { preset = "greeter" })
-    hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha" })
+    hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha", mask_threshold = 0.004, mask_feather = 0 })
 end
 
 hl.layer_rule({ match = { namespace = "glass-backdrop" }, order = 1 })
@@ -114,6 +115,10 @@ hl.layer_rule({ match = { namespace = "glass-panel" }, order = -1, no_anim = tru
 hl.layer_rule({ match = { namespace = "glass-bar" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-dock" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = true })
+-- The still picture of a screenshot, and the selection on it: glass above them
+-- would bend its own picture.
+hl.layer_rule({ match = { namespace = "^hyprpicker$" }, order = -4, no_anim = true })
+hl.layer_rule({ match = { namespace = "^selection$" }, order = -5, no_anim = true })
 
 -- Windows --------------------------------------------------------------------
 

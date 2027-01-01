@@ -16,7 +16,8 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     exclusionMode: ExclusionMode.Ignore
     anchors { top: true; bottom: true; left: true; right: true }
-    color: Qt.rgba(0.03, 0.03, 0.03, 0.24)
+    // Starts as the bare wallpaper, just enough for the glass, so nothing jumps.
+    color: Qt.rgba(0.03, 0.03, 0.03, 0.02 + 0.44 * Session.progress)
     visible: shown
     mask: Session.mode ? null : nothing
     Region { id: nothing }

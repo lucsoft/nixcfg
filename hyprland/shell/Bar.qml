@@ -12,8 +12,8 @@ PanelWindow {
     required property var modelData
     readonly property var monitor: Hyprland.monitorFor(modelData)
     readonly property var workspace: monitor?.activeWorkspace
-    readonly property bool empty: (workspace?.toplevels.values.length ?? 0) === 0
-    // These hide the desktop and its big clock.
+    // Then the desktop has its big clock.
+    readonly property bool empty: Boxes.on(monitor).length === 0
     readonly property bool covered: ["overview", "launchpad"].includes(Session.mode)
     readonly property bool here: monitor === Session.monitor
     readonly property bool peeking: Session.peeking === modelData
@@ -127,7 +127,7 @@ PanelWindow {
             Status {
                 id: status
                 anchors.centerIn: parent
-                time: !root.empty || root.covered ? Qt.locale().toString(clock.date, Theme.tr("ddd MMM d  h:mm", "ddd d. MMM  HH:mm")) : ""
+                time: !root.empty || Session.mode === "launchpad" ? Qt.locale().toString(clock.date, Theme.tr("ddd MMM d  h:mm", "ddd d. MMM  HH:mm")) : ""
             }
         }
     }
