@@ -62,6 +62,7 @@ stdenvNoCC.mkDerivation {
     install -Dm644 metadata.json extension.js prefs.js workshop.js workshop-store.js steam-progress.js \
       desktop-window.js web.js web-view.js -t $dir
     install -Dm644 de.lucsoft.wpebg.Workshop.desktop -t $out/share/applications
+    install -Dm644 de.lucsoft.wpebg.Workshop.svg -t $out/share/icons/hicolor/scalable/apps
 
     install -Dm644 schemas/de.lucsoft.wpebg.gschema.xml \
       $dir/schemas/de.lucsoft.wpebg.gschema.xml
