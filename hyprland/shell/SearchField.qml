@@ -20,7 +20,7 @@ Glass {
         font { family: Theme.font; pixelSize: 22 }
         clip: true
         focus: true
-        selectionColor: Qt.rgba(1, 1, 1, 0.3)
+        selectionColor: Qt.alpha(Theme.text, 0.3)
         onAccepted: root.accepted()
         Keys.onUpPressed: root.step(-1)
         Keys.onDownPressed: root.step(1)
@@ -32,7 +32,7 @@ Glass {
         anchors { left: input.left; verticalCenter: input.verticalCenter }
         visible: !input.text
         text: root.placeholder
-        color: Qt.rgba(1, 1, 1, 0.62)
+        color: Qt.alpha(Theme.text, 0.62)
         font.pixelSize: 22
     }
 }

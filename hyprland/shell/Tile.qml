@@ -24,7 +24,7 @@ Glass {
         width: 42; height: 42; radius: 21
         color: root.on ? Theme.text : Theme.hover
         Behavior on color { ColorAnimation { duration: 160 } }
-        Symbol { anchors.centerIn: parent; size: 18; name: root.icon; color: root.on ? "#1c1c1c" : Theme.text }
+        Symbol { anchors.centerIn: parent; size: 18; name: root.icon; color: root.on ? Theme.inverse : Theme.text }
         MouseArea { anchors { fill: parent; margins: -8 } enabled: root.more; onClicked: root.toggled() }
     }
     Column {

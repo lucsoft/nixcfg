@@ -62,7 +62,7 @@ PanelWindow {
                 MouseArea {
                     implicitWidth: 19; implicitHeight: 19
                     onClicked: Session.toggle("launchpad")
-                    Image { anchors.fill: parent; source: "nix-snowflake.png"; sourceSize: Qt.size(76, 76); mipmap: true }
+                    Symbol { anchors.fill: parent; source: Qt.resolvedUrl("nix-snowflake.png") }
                 }
                 Row {
                     spacing: 7
@@ -74,7 +74,7 @@ PanelWindow {
                             width: current ? 22 : 7
                             height: 7
                             radius: 3.5
-                            color: current ? Theme.text : Qt.rgba(1, 1, 1, 0.42)
+                            color: current ? Theme.text : Qt.alpha(Theme.text, 0.42)
                             Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
                             MouseArea { anchors.fill: parent; anchors.margins: -5; onClicked: parent.modelData.activate() }
                         }

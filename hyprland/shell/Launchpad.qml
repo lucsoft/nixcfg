@@ -58,7 +58,7 @@ Item {
                     Rectangle {
                         anchors { fill: icon; margins: -14 }
                         radius: 26
-                        color: cell.current || cell.containsMouse ? Theme.hover : "transparent"
+                        color: cell.current || cell.containsMouse ? Qt.alpha(Theme.bare, 0.13) : "transparent"
                     }
                     IconImage {
                         id: icon
@@ -72,6 +72,7 @@ Item {
                         anchors { top: icon.bottom; topMargin: 14; horizontalCenter: parent.horizontalCenter }
                         width: Math.min(implicitWidth, cell.width - 20)
                         text: cell.modelData.name
+                        color: Theme.bare
                         font.pixelSize: 15
                     }
                 }
@@ -96,7 +97,7 @@ Item {
             delegate: Rectangle {
                 required property int index
                 width: 8; height: 8; radius: 4
-                color: index === list.currentIndex ? Theme.text : Qt.rgba(1, 1, 1, 0.35)
+                color: index === list.currentIndex ? Theme.bare : Qt.alpha(Theme.bare, 0.35)
                 MouseArea { anchors.fill: parent; anchors.margins: -6; onClicked: root.selected = parent.index * root.columns * root.rows }
             }
         }

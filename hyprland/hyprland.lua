@@ -55,13 +55,19 @@ if hl.plugin.hyprglass then
         default_theme = "dark",
         layers = { enabled = true, mask_mode = "contour", mask_threshold = 0.08, mask_feather = 0.12 },
     })
+    -- shell/Appearance.qml switches between the dark and the light values.
+    local function light(tint)
+        return { tint_color = 0xffffff00 + tint, brightness = 1.06, contrast = 0.78, saturation = 1.35, adaptive_dim = 0, adaptive_boost = 0.1 }
+    end
+    local digits = { tint_color = 0xffffff0a, brightness = 1.15, contrast = 1.0, saturation = 1.15, adaptive_dim = 0.22, adaptive_boost = 0 }
+    local backdrop = { brightness = 0.9, contrast = 1.08, saturation = 1.2, vibrancy = 0.15, adaptive_dim = 0.4, adaptive_boost = 0 }
     -- Liquid Greeter's glass: a sharp lens at the rim, a soft face.
     hg.preset("greeter", {
         inherits = "clear",
         blur_strength = 0.35,
         glass_opacity = 1.0,
-        tint_color = 0x2121211a,
-        brightness = 0.96, contrast = 1.0, saturation = 1.15, adaptive_dim = 0.22,
+        dark = { tint_color = 0x2121211a, brightness = 0.96, contrast = 1.0, saturation = 1.15, adaptive_dim = 0.22 },
+        light = light(0x40),
         refraction_strength = 1.0,
         edge_thickness_px = 18,
         edge_height = 34,
@@ -73,15 +79,21 @@ if hl.plugin.hyprglass then
         chromatic_aberration = 0.12,
     })
     -- Result lists and notifications carry text, so more blur.
-    hg.preset("sheet", { inherits = "greeter", blur_strength = 0.9, tint_color = 0x1c1c1c30, adaptive_dim = 0.35 })
+    hg.preset("sheet", {
+        inherits = "greeter", blur_strength = 0.9,
+        dark = { tint_color = 0x1c1c1c30, adaptive_dim = 0.35 },
+        light = light(0x5c),
+    })
     -- The digits are thin strokes: all rim.
     hg.preset("digits", {
-        inherits = "greeter", blur_strength = 0.1, tint_color = 0xffffff0a, brightness = 1.15,
+        inherits = "greeter", blur_strength = 0.1,
+        dark = digits, light = digits, -- on the wallpaper, so the same in both
         refraction_strength = 1.0, edge_thickness_px = 10, edge_height = 34,
         fresnel_strength = 0.6, bevel_strength = 1.0, bevel_size = 2.2,
     })
     hg.preset("backdrop", {
-        inherits = "clear", xray = true, blur_strength = 0, brightness = 0.9, contrast = 1.08, saturation = 1.2,
+        inherits = "clear", xray = true, blur_strength = 0,
+        dark = backdrop, light = backdrop,
         refraction_strength = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
     })
     hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03, mask_feather = 0 })

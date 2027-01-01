@@ -8,6 +8,7 @@ Rectangle {
     ShaderEffect {
         anchors.fill: parent
         readonly property real radius: Math.min(root.radius, width / 2, height / 2)
+        readonly property real day: Theme.day
         readonly property size size: Qt.size(width, height)
         fragmentShader: Qt.resolvedUrl("rim.frag.qsb")
     }

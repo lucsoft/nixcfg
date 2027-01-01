@@ -30,7 +30,8 @@ Item {
             x: Math.min(1, Audio.volume) * parent.width - width / 2
             anchors.verticalCenter: parent.verticalCenter
             width: 20; height: 20; radius: 10
-            color: Theme.text
+            color: Theme.knob
+            border { width: 1; color: Qt.rgba(0, 0, 0, 0.16 * Theme.day) }
         }
     }
 }

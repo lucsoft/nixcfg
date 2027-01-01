@@ -19,6 +19,6 @@ Item {
         Component { id: glass; Glass { radius: height / 2; color: root.on ? Theme.text : root.hovered ? Theme.raised : Theme.card } }
         Component { id: flat; Rectangle { radius: height / 2; color: root.hovered ? Theme.hover : "transparent" } }
     }
-    Symbol { anchors.centerIn: parent; name: root.icon; size: root.size; color: root.on ? "#1c1c1c" : Theme.text }
+    Symbol { anchors.centerIn: parent; name: root.icon; size: root.size; color: root.on ? Theme.inverse : Theme.text }
     MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; onClicked: root.clicked() }
 }

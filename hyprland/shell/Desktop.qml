@@ -31,6 +31,7 @@ PanelWindow {
         x: 84
         anchors { bottom: parent.bottom; bottomMargin: 72 }
         text: Qt.locale().toString(clock.date, Theme.tr("dddd, MMMM d", "dddd, d. MMMM"))
+        color: Theme.bare
         font.pixelSize: 19
     }
     SystemClock { id: clock; precision: SystemClock.Minutes }

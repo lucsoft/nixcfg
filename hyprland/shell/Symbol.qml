@@ -6,6 +6,7 @@ import Quickshell.Widgets
 // A symbolic icon in the text colour.
 Item {
     property string name
+    property url source: Quickshell.iconPath(name)
     property int size: 16
     property color color: Theme.text
 
@@ -15,7 +16,7 @@ Item {
     IconImage {
         id: image
         anchors.fill: parent
-        source: Quickshell.iconPath(parent.name)
+        source: parent.source
         visible: false
     }
     MultiEffect {

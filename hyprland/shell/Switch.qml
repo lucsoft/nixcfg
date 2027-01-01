@@ -14,7 +14,7 @@ MouseArea {
             x: root.on ? parent.width - width - 3 : 3
             anchors.verticalCenter: parent.verticalCenter
             width: 20; height: 20; radius: 10
-            color: root.on ? "#1c1c1c" : Theme.text
+            color: root.on ? Theme.inverse : Theme.knob
             Behavior on x { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         }
     }

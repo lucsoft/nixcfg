@@ -274,6 +274,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.min(implicitWidth, window.width - 60)
                         text: window.modelData.title
+                        color: Theme.bare
                     }
                 }
             }
