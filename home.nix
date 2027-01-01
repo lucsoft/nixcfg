@@ -187,7 +187,14 @@ in
     vscode
     rdts
     discord
-    signal-desktop
+    # Electron finds the keyring by the desktop's name and does not know
+    # Hyprland; Signal then refuses to open its database.
+    (symlinkJoin {
+      name = "signal-desktop";
+      paths = [ signal-desktop ];
+      nativeBuildInputs = [ makeWrapper ];
+      postBuild = "wrapProgram $out/bin/signal-desktop --add-flags --password-store=gnome-libsecret";
+    })
     unstable.gnome-secrets   # 26.11 ships pykcs11 1.5.18, which fails on Python 3.14
     ardia
     the-knife
