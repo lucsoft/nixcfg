@@ -179,7 +179,8 @@ writes `default`, so GNOME is preselected again.
 Its config is Lua (`hyprland/hyprland.lua`): Hyprland 0.57 dropped the old
 format. Web wallpapers do not work there, only scenes and videos.
 Title and window buttons are glass drawn by our own plugin,
-`hyprland/controls/`, which also draws the shadow of floating windows. It uses Hyprland's internal headers, so a nixpkgs update
+`hyprland/controls/`, which also draws the shadow of floating windows. The glass
+follows the system's `color-scheme`, light or dark. It uses Hyprland's internal headers, so a nixpkgs update
 that moves Hyprland can break its build.
 
 `--file` matters: without it `nixos-rebuild` falls back to

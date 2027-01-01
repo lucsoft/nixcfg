@@ -38,6 +38,7 @@
 #include <hyprland/src/render/pass/PassElement.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 
+#include "appearance.hpp"
 #include "ownBar.hpp"
 #include "shadow.hpp"
 
@@ -53,7 +54,6 @@ constexpr auto   PASS = "GlassControls";
 using std::lerp;
 
 enum eButton { FLOAT, FULL, CLOSE, TITLE, NONE };
-
 
 struct SSpring {
     double response, damping, value = 0, speed = 0, target = 0;
@@ -97,6 +97,8 @@ struct SState {
     bool                             mayDrag = false, dragging = false, over = false;
     PHLWINDOWREF                     clicked;
     Time::steady_tp                  clickedAt, stepped;
+    SSpring                          day{.40, 1}; // 0 in the dark style, 1 in the light one
+    bool                             dawning = false;
 };
 static UP<SState> g;
 
@@ -366,6 +368,9 @@ void CControls::render(Render::CRenderContext& ctx, bool title, CBox quad, Vecto
     };
     const auto LOCAL = [&](Vector2D p) { return (p + shift) * S - quad.pos(); };
 
+    // As with Apple's, the optics grow with the height of the glass.
+    const auto LENS = [&](double height) { SET("lens", .4 * height * S, .8 * height * S, .2 * height * S, .35 * height * S); };
+
     SET("quad", quad.w, quad.h);
     // Scaled down by an overview, the copy is smaller than the quad: no lens there.
     const bool SAME = from.size() == quad.size();
@@ -373,6 +378,7 @@ void CControls::render(Render::CRenderContext& ctx, bool title, CBox quad, Vecto
     SET("valid", X1 - from.x + .5, Y1 - from.y + .5, X2 - from.x - .5, Y2 - from.y - .5);
     SET("scale", S);
     SET("alpha", a);
+    SET("day", g->day.clamped());
     glUniform1i(AT("title"), title);
     glUniform1i(AT("text"), 1);
 
@@ -382,7 +388,7 @@ void CControls::render(Render::CRenderContext& ctx, bool title, CBox quad, Vecto
         const Vector2D MID  = LOCAL({BOX.x + MARGIN + m_titleWidth / 2, middle(SMALL)}).round();
         const auto     SIZE = m_title->m_size;
         SET("pill", MID.x, MID.y, m_titleWidth / 2 * S, SMALL / 2 * S);
-        SET("lens", 8 * S, 10 * S, 1.1 * S, .26);
+        LENS(SMALL);
         SET("shadow", .26, 3 * S, 5 * S);
         SET("light", 0, 0, 0);
         SET("flash", 0);
@@ -397,7 +403,7 @@ void CControls::render(Render::CRenderContext& ctx, bool title, CBox quad, Vecto
         const auto   MID = LOCAL(PILL.middle), MOUSE = LOCAL(g->mouse - offset());
         const double T = s.size.clamped(), GROW = std::max(0., s.grow.value), PRESS = std::max(0., s.press.value);
         SET("pill", MID.x, MID.y, PILL.width / 2 * S, PILL.height / 2 * S);
-        SET("lens", lerp(8, 16, T) * S, lerp(10, 22, T) * S, lerp(1.1, 2, T) * S, lerp(.26, .32, T));
+        LENS(PILL.height);
         SET("shadow", lerp(.26, .44, T) + .1 * GROW, (lerp(3, 5, T) + 2 * GROW) * S, (lerp(5, 9, T) + 3 * GROW) * S);
         SET("light", MOUSE.x, MOUSE.y, GROW);
         SET("flash", .12 * PRESS);
@@ -623,12 +629,14 @@ static void onFrame() {
     const double DT  = std::min(.033, std::chrono::duration<double>(NOW - g->stepped).count());
     g->stepped       = NOW;
     bool moved       = false;
+    g->day.step(DT);
+    g->dawning = !g->day.settle();
     for (const auto& REF : std::vector{g->all}) {
         const auto C = REF.lock();
         if (!C)
             continue;
         keepOnScreen(C);
-        if (C->step(DT) && !C->hidden()) {
+        if ((C->step(DT) || g->dawning) && !C->hidden()) {
             C->damageEntire();
             moved = true;
         }
@@ -641,10 +649,19 @@ static void onFrame() {
 // What is damaged before a frame is drawn belongs to that frame: ask for the next.
 static void afterFrame() {
     for (const auto& REF : g->all) {
-        if (const auto C = REF.lock(); C && C->m_moving)
+        if (const auto C = REF.lock(); C && (C->m_moving || g->dawning))
             C->damageEntire();
     }
     Shadow::askForNext();
+}
+
+static void onAppearance(bool light) {
+    static bool first = true;
+    g->day.target = light;
+    if (std::exchange(first, false))
+        g->day.value = light;
+    g->dawning = true;
+    afterFrame();
 }
 
 static void add(PHLWINDOW w) {
@@ -695,11 +712,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             add(w);
     for (const auto& m : State::monitorState()->monitors())
         g_pHyprRenderer->damageMonitor(m);
+    Appearance::init(onAppearance);
 
     return {"glass-controls", "Liquid Glass window controls", "lucsoft", "1.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
+    Appearance::exit();
     setOver(false);
     g_pHyprRenderer->context().m_pass.removeAllOfType(PASS);
     for (const auto& m : State::monitorState()->monitors())

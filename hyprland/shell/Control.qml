@@ -52,8 +52,7 @@ Item {
 
         Column {
             id: side
-            readonly property real cell: (width - 3 * spacing) / 4
-            readonly property real half: 2 * cell + spacing
+            readonly property real half: (width - spacing) / 2
             width: 372
             anchors { top: parent.top; topMargin: 62; right: parent.right; rightMargin: 14 - 40 * (1 - Session.panelProgress) }
             spacing: 12
@@ -166,6 +165,7 @@ Item {
                 spacing: side.spacing
                 Repeater {
                     model: [
+                        { icon: "weather-clear-night-symbolic", lit: () => Appearance.dark, run: () => Appearance.toggle() },
                         // After the controls have faded out.
                         { icon: "applets-screenshooter-symbolic", run: () => root.leave(() => Session.run(["sh", "-c", "sleep 0.4; exec grimblast --freeze copysave area"])) },
                         { icon: "emblem-system-symbolic", run: () => root.leave(() => Session.settings("")) },
@@ -174,8 +174,9 @@ Item {
                     ]
                     delegate: RoundButton {
                         required property var modelData
-                        width: side.cell; height: 56
+                        width: (side.width - 4 * side.spacing) / 5; height: 56
                         icon: modelData.icon
+                        on: modelData.lit?.() ?? false
                         onClicked: modelData.run()
                     }
                 }
