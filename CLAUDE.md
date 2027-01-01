@@ -178,6 +178,8 @@ writes the other one there and logs out. A Hyprland that exits within 20 s
 writes `default`, so GNOME is preselected again.
 Its config is Lua (`hyprland/hyprland.lua`): Hyprland 0.57 dropped the old
 format. Web wallpapers do not work there, only scenes and videos.
+Floating windows get their title bar from nixpkgs' hyprbars, patched in
+`hyprland/hyprbars/`; a nixpkgs update that moves it can break the patch.
 
 `--file` matters: without it `nixos-rebuild` falls back to
 `/etc/nixos/configuration.nix`, which is not this repo.
