@@ -54,7 +54,7 @@ Singleton {
     // windows start out exactly over the real ones.
     property bool ready: true
     property real progress: mode !== "" && ready ? 1 : 0
-    Behavior on progress { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
+    Behavior on progress { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
     Timer { running: !root.ready; interval: 150; onTriggered: root.ready = true }
 
     // Pressing Super already builds the overview, unseen, so that letting go

@@ -11,10 +11,11 @@ PanelWindow {
     readonly property var monitor: Hyprland.monitorFor(modelData)
     readonly property bool overview: Session.mode === "overview" && monitor === Session.monitor
     readonly property bool shown: Session.mode ? overview : room.free
-    readonly property size small: dock.span(40)
-    // 1 in the overview
-    property real grown: overview ? 1 : 0
-    Behavior on grown { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
+    readonly property size small: dock.span(desktop)
+    readonly property real desktop: 0.78
+    // 1 in the overview, in step with its windows
+    property real grown: overview && Session.ready ? 1 : 0
+    Behavior on grown { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
 
     Room {
         id: room
@@ -34,12 +35,12 @@ PanelWindow {
 
     Dock {
         id: dock
-        icon: 40 + 6 * root.grown
+        zoom: root.desktop + (1 - root.desktop) * root.grown
         anchors { bottom: parent.bottom; bottomMargin: 14 + 12 * root.grown; horizontalCenter: parent.horizontalCenter }
         transform: Translate {
             id: slide
             y: root.shown ? 0 : root.implicitHeight
-            Behavior on y { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
         }
     }
 }

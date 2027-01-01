@@ -4,8 +4,9 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
 
-// The menu bar. Only where no window needs its place, with an overlay open or
-// with the pointer in the upper right corner, so a window gets the whole screen.
+// The menu bar: workspaces on the left, controls on the right. Each half is
+// there where no window needs its place, with an overlay open or with the
+// pointer in the upper right corner, so a window gets the whole screen.
 PanelWindow {
     id: root
     required property var modelData
@@ -14,14 +15,20 @@ PanelWindow {
     readonly property bool empty: (workspace?.toplevels.values.length ?? 0) === 0
     // These hide the desktop and its big clock.
     readonly property bool covered: ["overview", "launchpad"].includes(Session.mode)
-    readonly property bool overlay: covered || Session.panel !== ""
+    readonly property bool here: monitor === Session.monitor
     readonly property bool peeking: Session.peeking === modelData
-    readonly property bool shown: room.free || peeking || (overlay && monitor === Session.monitor)
+    readonly property bool leftShown: leftRoom.free || peeking || (covered && here)
+    readonly property bool rightShown: rightRoom.free || peeking || ((covered || Session.panel !== "") && here)
 
     Room {
-        id: room
+        id: leftRoom
         monitor: root.monitor
-        areas: [left, tray, right].filter(part => part.width > 0).map(part => Qt.rect(part.x, part.y, part.width, part.height))
+        areas: [Qt.rect(left.x, left.y, left.width, left.height)]
+    }
+    Room {
+        id: rightRoom
+        monitor: root.monitor
+        areas: [Qt.rect(tray.x, right.y, right.x + right.width - tray.x, right.height)]
     }
 
     screen: modelData
@@ -31,28 +38,33 @@ PanelWindow {
     anchors { top: true; left: true; right: true }
     implicitHeight: 64
     color: "transparent"
-    visible: shown || strip.y > -implicitHeight
-    // Not `item: left`: that misses the strip sliding in, and stays off screen.
+    visible: leftShown || rightShown || leftStrip.y > -implicitHeight || rightStrip.y > -implicitHeight
+    // Not `item: left`: that misses a half sliding in, and stays off screen.
     // Called out by the pointer, it is one strip: on the way to an icon the
     // pointer must not leave it.
     mask: Region {
         width: root.peeking && !Session.mode && !Session.panel ? root.width : 0
         height: root.implicitHeight
         regions: [
-            Region { x: left.x; y: left.y; width: left.width; height: left.height },
-            Region { x: tray.x; y: tray.y; width: tray.width; height: tray.height },
-            Region { x: right.x; y: right.y; width: right.width; height: right.height }
+            Region { x: left.x; y: left.y; width: root.leftShown ? left.width : 0; height: left.height },
+            Region { x: tray.x; y: tray.y; width: root.rightShown ? tray.width : 0; height: tray.height },
+            Region { x: right.x; y: right.y; width: root.rightShown ? right.width : 0; height: right.height }
         ]
     }
 
     HoverHandler { onHoveredChanged: Session.peek(root.modelData, hovered && root.peeking) }
 
-    Item {
-        id: strip
-        width: parent.width
-        height: parent.height
-        y: root.shown ? 0 : -root.implicitHeight
+    component Strip: Item {
+        property bool shown
+        width: root.width
+        height: root.implicitHeight
+        y: shown ? 0 : -height
         Behavior on y { NumberAnimation { duration: 260; easing.type: Easing.OutQuint } }
+    }
+
+    Strip {
+        id: leftStrip
+        shown: root.leftShown
 
         Glass {
             id: left
@@ -88,6 +100,11 @@ PanelWindow {
                 }
             }
         }
+    }
+
+    Strip {
+        id: rightStrip
+        shown: root.rightShown
 
         Glass {
             id: tray
