@@ -106,16 +106,16 @@ hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = tr
 -- libadwaita's header bar, for floating windows that do not draw their own.
 hl.plugin.load("@hyprbars@/lib/libhyprbars.so")
 
-local title_bar = 46
+local title_bar = 37
 if hl.plugin.hyprbars then
     hl.config({ plugin = { hyprbars = {
-        bar_height = title_bar, bar_color = "rgb(2e2e32)", bar_padding = 11, bar_button_padding = 6,
+        bar_height = title_bar, bar_color = "rgb(2e2e32)", bar_padding = 7, bar_button_padding = 6,
         bar_precedence_over_border = true,
         bar_text_font = "Adwaita Sans", bar_text_size = 15, bar_text_weight = "bold", ["col.text"] = "rgb(ffffff)",
         on_double_click = [[hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" })']],
     } } })
     hl.plugin.hyprbars.add_button({
-        bg_color = "rgba(ffffff1a)", fg_color = "rgb(ffffff)", size = 24, icon = "✕",
+        bg_color = "rgba(ffffff1a)", fg_color = "rgb(ffffff)", size = 22, icon = "close",
         action = "hyprctl dispatch 'hl.dsp.window.close()'",
     })
     hl.window_rule({ match = { float = false }, ["hyprbars:no_bar"] = true })

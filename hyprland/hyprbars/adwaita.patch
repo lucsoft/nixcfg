@@ -1,14 +1,45 @@
 --- a/barDeco.cpp
 +++ b/barDeco.cpp
-@@ -26,6 +26,7 @@
+@@ -26,8 +26,10 @@
  #include <hyprland/src/state/MonitorState.hpp>
  
  #include "globals.hpp"
 +#include "ownBar.hpp"
  #include "BarPassElement.hpp"
  
++#include <cairo/cairo.h>
  #include <climits>
-@@ -153,7 +154,7 @@
+ 
+ using namespace Render::GL;
+@@ -36,6 +38,27 @@
+     return CHyprColor{sc<uint64_t>(color)};
+ }
+ 
++// Adwaita's window-close-symbolic: two strokes, 2 of 16 px wide, cut off square.
++static SP<Render::ITexture> closeIcon(CHyprColor color, int size) {
++    const auto SURFACE = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
++    const auto CAIRO   = cairo_create(SURFACE);
++    cairo_scale(CAIRO, size / 16.0, size / 16.0);
++    cairo_rectangle(CAIRO, 4, 4, 8, 8);
++    cairo_clip(CAIRO);
++    cairo_set_source_rgba(CAIRO, color.r, color.g, color.b, color.a);
++    cairo_set_line_width(CAIRO, 2);
++    cairo_move_to(CAIRO, 3, 3);
++    cairo_line_to(CAIRO, 13, 13);
++    cairo_move_to(CAIRO, 13, 3);
++    cairo_line_to(CAIRO, 3, 13);
++    cairo_stroke(CAIRO);
++    cairo_surface_flush(SURFACE);
++    const auto TEXTURE = g_pHyprRenderer->createTexture(SURFACE);
++    cairo_destroy(CAIRO);
++    cairo_surface_destroy(SURFACE);
++    return TEXTURE;
++}
++
+ CHyprBar::CHyprBar(PHLWINDOW pWindow) : IHyprWindowDecoration(pWindow) {
+     m_pWindow = pWindow;
+ 
+@@ -153,7 +176,7 @@
  
  void CHyprBar::onMouseMove(Vector2D coords) {
      // ensure proper redraws of button icons on hover when using hardware cursors
@@ -17,17 +48,29 @@
          damageOnButtonHover();
  
      // buttons_on_hover: the buttons only exist while the cursor is over the bar,
-@@ -381,6 +382,9 @@
+@@ -381,6 +404,11 @@
                  button.iconTex = nullptr;
          }
  
 +        // libadwaita: 10 % of the text colour, 15 % under the pointer
 +        if (m_iButtonHoverState & (1 << i))
 +            color.a *= 1.5;
++        if (m_pWindow != Desktop::focusState()->window())
++            color.a *= 0.5;
          color.a *= a;
  
          CBox buttonBox = {barBox->x + (BUTTONSRIGHT ? barBox->w - offset - scaledButtonSize : offset), barBox->y + (barBox->h - scaledButtonSize) / 2.0, scaledButtonSize,
-@@ -434,8 +438,9 @@
+@@ -427,7 +455,8 @@
+             // render icon
+             auto fgcol = button.userfg ? button.fgcol : (button.bgcol.r + button.bgcol.g + button.bgcol.b < 1) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
+ 
+-            button.iconTex =
++            button.iconTex = button.icon == "close" ?
++                closeIcon(fgcol, std::round(16 * scale)) :
+                 g_pHyprRenderer->renderText(button.icon, fgcol, std::round(button.size * 0.62 * scale), false, g_pGlobalState->config.barTextFont->value(), scaledButtonSize);
+             button.m_fIconScale = scale;
+         }
+@@ -440,8 +469,9 @@
          CBox       pos   = {iconX, iconY, button.iconTex->m_size.x, button.iconTex->m_size.y};
          pos.round(); // snap to whole pixels, otherwise the icon is sampled at a half-pixel offset and blurs
  
@@ -38,7 +81,56 @@
          offset += scaledButtonsPad + scaledButtonSize;
  
          bool currentBit = (m_iButtonHoverState & (1 << i)) != 0;
-@@ -696,6 +701,12 @@
+@@ -556,7 +586,7 @@
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+ 
+         glStencilFunc(GL_NOTEQUAL, 1, -1);
+-        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
++        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+     }
+ 
+     if (SHOULDBLUR)
+@@ -567,6 +597,19 @@
+         g_pHyprOpenGL->renderRect(ctx, titleBarBox, color,
+                                   CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower()});
+ 
++    // The bar is above these corners, so fill up what rounding takes from the program.
++    if (const auto SURFACE = PWINDOW->backend().surface(); ROUNDING && SURFACE && SURFACE->m_current.texture) {
++        const auto POS  = PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + PWINDOW->presentation().floatingOffset() + WORKSPACEOFFSET - pMonitor->m_position;
++        const auto SIZE = PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++        CBox       content = {POS.x, POS.y, SIZE.x, SIZE.y};
++        content.scale(pMonitor->m_scale).round();
++        const double CORNER = std::ceil(ROUNDING * pMonitor->m_scale) + 1;
++        CRegion      corners{CBox{content.x, content.y, CORNER, CORNER}};
++        corners.add(CBox{content.x + content.w - CORNER, content.y, CORNER, CORNER});
++        g_pHyprOpenGL->renderTexture(ctx, SURFACE->m_current.texture, content, {.surface = SURFACE, .a = a, .clipRegion = corners});
++        g_pHyprOpenGL->scissor(ctx, titleBarBox);
++    }
++
+     // render title
+     const int  SCALEDTEXTSIZE = std::round(g_pGlobalState->config.barTextSize->value() * pMonitor->m_scale);
+     const auto TITLE          = m_forcedTitle.value_or(PWINDOW->metadata().title());
+@@ -602,12 +645,18 @@
+         const auto scaledBarPadding  = BARPADDING * pMonitor->m_scale;
+         const auto xOffset           = ALIGN == "left" ? std::round(scaledBarPadding + (BUTTONSRIGHT ? 0 : scaledButtonsSize)) :
+                                                          std::round(((BARBUF.x - scaledBorderSize) / 2.0 - m_pTextTex->m_size.x / 2.0));
+-        const auto yOffset           = std::round((BARBUF.y - m_pTextTex->m_size.y) / 2.0);
++        const auto yOffset           = std::floor((BARBUF.y - pMonitor->m_scale - m_pTextTex->m_size.y) / 2.0);
+         CBox       titleBox          = {textBox.x + xOffset, textBox.y + yOffset, m_pTextTex->m_size.x, m_pTextTex->m_size.y};
+ 
+         g_pHyprOpenGL->renderTexture(ctx, m_pTextTex, titleBox, {.a = a});
+     }
+ 
++    // libadwaita's --headerbar-shade-color
++    CBox line = {textBox.x, textBox.y + textBox.h - std::round(pMonitor->m_scale), textBox.w, std::round(pMonitor->m_scale)};
++    g_pHyprOpenGL->renderRect(ctx, line, CHyprColor(0, 0, 0, 0.36 * a), {});
++
++    // ...which the title and the buttons do not count as part of the bar
++    textBox.h -= line.h;
+     renderBarButtons(ctx, &textBox, pMonitor->m_scale, a);
+     m_bButtonsDirty = false;
+ 
+@@ -696,6 +745,12 @@
      if (PWINDOW->m_ruleApplicator->m_otherProps.props.contains(g_pGlobalState->titleColorRuleIdx))
          m_bForcedTitleColor = CHyprColor(Config::ParserUtils::parseColor(PWINDOW->m_ruleApplicator->m_otherProps.props.at(g_pGlobalState->titleColorRuleIdx)->effect).value_or(0));
  
@@ -51,3 +143,14 @@
      if (prevHidden != m_hidden)
          g_pDecorationPositioner->repositionDeco(this);
      if (prevForcedTitleColor != m_bForcedTitleColor)
+--- a/BarPassElement.cpp
++++ b/BarPassElement.cpp
+@@ -26,7 +26,7 @@
+ 
+ std::optional<CBox> CBarPassElement::boundingBox(Render::CRenderContext& ctx) {
+     // Temporary fix: expand the bar bb a bit, otherwise occlusion gets too aggressive.
+-    return data.deco->assignedBoxGlobal().translate(-ctx.m_data.pMonitor->m_position).expand(10);
++    return data.deco->assignedBoxGlobal().translate(-ctx.m_data.pMonitor->m_position).expand(20);
+ }
+ 
+ bool CBarPassElement::needsPrecomputeBlur(Render::CRenderContext&) {
