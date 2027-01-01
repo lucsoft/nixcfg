@@ -1,7 +1,7 @@
 # The user half of the Hyprland session: config, shell, wallpaper, lock.
 # Nothing here starts in GNOME; hyprland.lua starts the services.
 
-{ lib, pkgs, hyprbars, hyprglass, skwd-paper }:
+{ lib, pkgs, controls, hyprglass, skwd-paper }:
 
 let
   render-icons = pkgs.writeShellApplication {
@@ -74,7 +74,7 @@ in
   home.packages = with pkgs; [ hyprlock hypridle grimblast playerctl switch-desktop ];
 
   xdg.configFile."hypr/hyprland.lua".source = pkgs.replaceVars ./hyprland.lua {
-    inherit hyprbars hyprglass;
+    inherit controls hyprglass;
     wallpaper = "${skwd-paper}/bin/skwd-paper-v2";
     # wpctl's own spelling, not ours to fill in
     DEFAULT_AUDIO_SINK = null;

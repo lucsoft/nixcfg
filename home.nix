@@ -33,7 +33,7 @@ let
 
   # The Hyprland session (hyprland/): its two plugins, and the scene
   # renderer behind wpebg, which draws there without the GNOME extension.
-  hyprbars = pkgs.callPackage ./hyprland/hyprbars { };
+  hyprland-controls = pkgs.callPackage ./hyprland/controls { };
   hyprglass = pkgs.callPackage ./hyprland/hyprglass.nix { src = sources.hyprglass; };
   skwd-paper = pkgs.callPackage ./wpebg/skwd-paper.nix { skwdPin = sources.skwd-paper; };
 
@@ -168,7 +168,7 @@ in
 {
   imports = [
     rex.homeManagerModules.default
-    (import ./hyprland/home.nix { inherit lib pkgs hyprbars hyprglass skwd-paper; })
+    (import ./hyprland/home.nix { inherit lib pkgs hyprglass skwd-paper; controls = hyprland-controls; })
   ];
 
   home.username = "lucsoft";

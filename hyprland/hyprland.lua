@@ -19,7 +19,8 @@ hl.config({
     decoration = {
         rounding = 14,
         rounding_power = 2.4,
-        shadow = { enabled = true, range = 24, render_power = 3, color = "rgba(00000066)" },
+        -- Near to a Gaussian of 30 px: it fades out far away, and lies below.
+        shadow = { enabled = true, range = 90, render_power = 3, offset = { 0, 18 }, color = "rgba(00000052)", color_inactive = "rgba(00000033)" },
         blur = { enabled = true, size = 8, passes = 3 },
     },
     -- A dragged window goes to whichever side of another the pointer is on.
@@ -101,39 +102,15 @@ hl.layer_rule({ match = { namespace = "glass-panel" }, order = -1, no_anim = tru
 hl.layer_rule({ match = { namespace = "glass-bar" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = true })
 
--- Title bars -----------------------------------------------------------------
+-- Windows --------------------------------------------------------------------
 
--- libadwaita's header bar, for floating windows that do not draw their own.
-hl.plugin.load("@hyprbars@/lib/libhyprbars.so")
+-- Title and buttons as glass on the top edge, for windows without a title bar
+-- of their own. It also keeps floating windows from leaving at the top.
+hl.plugin.load("@controls@/lib/libglass-controls.so")
 
-local title_bar = 37
-if hl.plugin.hyprbars then
-    hl.config({ plugin = { hyprbars = {
-        bar_height = title_bar, bar_color = "rgb(2e2e32)", bar_padding = 7, bar_button_padding = 6,
-        bar_precedence_over_border = true,
-        bar_text_font = "Adwaita Sans", bar_text_size = 15, bar_text_weight = "bold", ["col.text"] = "rgb(ffffff)",
-        on_double_click = [[hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" })']],
-    } } })
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgba(ffffff1a)", fg_color = "rgb(ffffff)", size = 22, icon = "close",
-        action = "hyprctl dispatch 'hl.dsp.window.close()'",
-    })
-    hl.window_rule({ match = { float = false }, ["hyprbars:no_bar"] = true })
-    hl.window_rule({ match = { focus = false }, ["hyprbars:bar_color"] = "rgb(222226)", ["hyprbars:title_color"] = "rgba(ffffff80)" })
-end
+-- Between tiles there is no room for a soft shadow.
+hl.window_rule({ match = { float = false }, no_shadow = true })
 
--- Hyprland places a window before it has a title bar.
-local function keep_title_bar_on_screen(window)
-    local monitor, reserved, at, size = window.monitor, window.monitor.reserved, window.at, window.size
-    local left, top = monitor.x + reserved.left + gaps_out, monitor.y + reserved.top + gaps_out + title_bar
-    if at.y >= top then return end
-    local right = monitor.x + monitor.width / monitor.scale - reserved.right - gaps_out
-    local bottom = monitor.y + monitor.height / monitor.scale - reserved.bottom - gaps_out
-    local width, height = math.min(size.x, right - left), math.min(size.y, bottom - top)
-    local target = "address:" .. window.address
-    hl.dispatch(hl.dsp.window.resize({ window = target, x = width, y = height }))
-    hl.dispatch(hl.dsp.window.move({ window = target, x = math.max(left, math.min(at.x, right - width)), y = top }))
-end
 -- Where every window floats, a new one does too. The rule has to be in place
 -- before it opens, or it would be tiled for a moment.
 local float_new = hl.window_rule({ match = { class = ".*" }, float = true, enabled = false })
@@ -174,14 +151,8 @@ end
 hl.on("window.open", function(window)
     -- Not menus and games.
     if not window.floating or window.xwayland or window.fullscreen ~= 0 then return end
-    keep_title_bar_on_screen(window)
     step_aside(window)
 end)
-local function toggle_floating()
-    hl.dispatch(hl.dsp.window.float({ action = "toggle" }))
-    local window = hl.get_active_window()
-    if window and window.floating then keep_title_bar_on_screen(window) end
-end
 
 -- Dragging -------------------------------------------------------------------
 
@@ -312,7 +283,7 @@ key("SUPER + L", hl.dsp.exec_cmd("loginctl lock-session"))
 key("SUPER + Q", hl.dsp.window.close())
 key("ALT + F4", hl.dsp.window.close())
 key("SUPER + F", hl.dsp.window.fullscreen())
-key("SUPER + V", toggle_floating)
+key("SUPER + V", hl.dsp.window.float({ action = "toggle" }))
 key("SUPER + J", hl.dsp.layout("togglesplit"))
 key("ALT + Tab", hl.dsp.window.cycle_next())
 key("Print", hl.dsp.exec_cmd("grimblast --freeze copysave area"))
