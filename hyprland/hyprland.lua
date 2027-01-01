@@ -134,9 +134,48 @@ local function keep_title_bar_on_screen(window)
     hl.dispatch(hl.dsp.window.resize({ window = target, x = width, y = height }))
     hl.dispatch(hl.dsp.window.move({ window = target, x = math.max(left, math.min(at.x, right - width)), y = top }))
 end
+-- Where every window floats, a new one does too. The rule has to be in place
+-- before it opens, or it would be tiled for a moment.
+local float_new = hl.window_rule({ match = { class = ".*" }, float = true, enabled = false })
+local function update_float_new(closing)
+    local workspace = hl.get_active_special_workspace() or hl.get_active_workspace()
+    local floating, tiled = false, false
+    for _, window in ipairs(workspace and workspace:get_windows() or {}) do
+        if window.mapped and not window.hidden and not window.pinned and window.address ~= closing then
+            if window.floating then floating = true else tiled = true end
+        end
+    end
+    float_new:set_enabled(floating and not tiled)
+end
+for _, event in ipairs({
+    "window.open", "window.destroy", "window.update_state", "window.move_to_workspace",
+    "workspace.active", "workspace.special_active", "monitor.focused", "config.reloaded",
+}) do
+    hl.on(event, function() update_float_new() end)
+end
+hl.on("window.close", function(window) update_float_new(window.address) end)
+
+-- All of them open in the middle: do not cover one of the same size.
+local function step_aside(window)
+    local at, size, moved = window.at, window.size, true
+    local bottom = window.monitor.y + window.monitor.height / window.monitor.scale - gaps_out
+    while moved and at.y + size.y + 40 <= bottom do
+        moved = false
+        for _, other in ipairs(window.workspace:get_windows()) do
+            if other.address ~= window.address and other.floating and math.abs(other.at.x - at.x) < 8 and math.abs(other.at.y - at.y) < 8
+                and math.abs(other.size.x - size.x) < 8 and math.abs(other.size.y - size.y) < 8 then
+                at, moved = { x = at.x + 40, y = at.y + 40 }, true
+            end
+        end
+    end
+    if at.x ~= window.at.x then hl.dispatch(hl.dsp.window.move({ window = "address:" .. window.address, x = at.x, y = at.y })) end
+end
+
 hl.on("window.open", function(window)
     -- Not menus and games.
-    if window.floating and not window.xwayland and window.fullscreen == 0 then keep_title_bar_on_screen(window) end
+    if not window.floating or window.xwayland or window.fullscreen ~= 0 then return end
+    keep_title_bar_on_screen(window)
+    step_aside(window)
 end)
 local function toggle_floating()
     hl.dispatch(hl.dsp.window.float({ action = "toggle" }))
