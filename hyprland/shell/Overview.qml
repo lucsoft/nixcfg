@@ -304,6 +304,4 @@ Item {
         color: "transparent"
         Picture { anchors.fill: parent; source: root.carried?.wayland ?? null }
     }
-
-    Dock { transform: Translate { y: root.mix(140, 0) } anchors { bottom: parent.bottom; bottomMargin: 26; horizontalCenter: parent.horizontalCenter } }
 }

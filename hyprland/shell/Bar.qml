@@ -4,8 +4,8 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
 
-// The menu bar. Only on an empty workspace, with an overlay open or with the
-// pointer in the upper right corner, so a window gets the whole screen.
+// The menu bar. Only where no window needs its place, with an overlay open or
+// with the pointer in the upper right corner, so a window gets the whole screen.
 PanelWindow {
     id: root
     required property var modelData
@@ -16,7 +16,13 @@ PanelWindow {
     readonly property bool covered: ["overview", "launchpad"].includes(Session.mode)
     readonly property bool overlay: covered || Session.panel !== ""
     readonly property bool peeking: Session.peeking === modelData
-    readonly property bool shown: empty || peeking || (overlay && monitor === Session.monitor)
+    readonly property bool shown: room.free || peeking || (overlay && monitor === Session.monitor)
+
+    Room {
+        id: room
+        monitor: root.monitor
+        areas: [left, tray, right].filter(part => part.width > 0).map(part => Qt.rect(part.x, part.y, part.width, part.height))
+    }
 
     screen: modelData
     WlrLayershell.namespace: "glass-bar"

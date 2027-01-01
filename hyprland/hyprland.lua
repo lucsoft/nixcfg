@@ -98,6 +98,7 @@ if hl.plugin.hyprglass then
     })
     hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03, mask_feather = 0 })
     hg.layer("glass-bar", { preset = "greeter" })
+    hg.layer("glass-dock", { preset = "sheet" })
     hg.layer("glass-overlay", { preset = "sheet" })
     hg.layer("glass-panel", { preset = "sheet" })
     hg.layer("glass-toasts", { preset = "sheet" })
@@ -111,6 +112,7 @@ hl.layer_rule({ match = { namespace = "glass-landing" }, no_anim = true })
 -- Last is on top: above the overlay, which would take the pointer.
 hl.layer_rule({ match = { namespace = "glass-panel" }, order = -1, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-bar" }, order = -2, no_anim = true })
+hl.layer_rule({ match = { namespace = "glass-dock" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = true })
 
 -- Windows --------------------------------------------------------------------

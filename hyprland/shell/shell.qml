@@ -11,6 +11,7 @@ ShellRoot {
     Variants { model: Quickshell.screens; Overlay {} }
     Variants { model: Quickshell.screens; Panel {} }
     Variants { model: Quickshell.screens; Bar {} }
+    Variants { model: Quickshell.screens; Shelf {} }
     Variants { model: Quickshell.screens; Corner {} }
     Variants { model: Quickshell.screens; Corner { right: true } }
     Toasts {}

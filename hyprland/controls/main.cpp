@@ -2,6 +2,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <format>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -20,6 +21,7 @@
 #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <hyprland/src/layout/target/WindowTarget.hpp>
@@ -240,6 +242,7 @@ class CControls : public IHyprWindowDecoration {
     void render(Render::CRenderContext& ctx, bool title, CBox quad, Vector2D shift, float a);
 
     bool m_moving = false;
+    CBox m_told;
 
   private:
     PHLWINDOWREF         m_window;
@@ -624,6 +627,19 @@ static void keepOnScreen(const SP<CControls>& controls) {
         TARGET->warpPositionSize();
 }
 
+// Tells the shell where the windows are, so that the dock and the menu bar can
+// make way. Hyprland itself sends nothing while one is dragged.
+static void tellBox(const SP<CControls>& controls) {
+    const auto W = controls->window();
+    if (!validMapped(W))
+        return;
+    const CBox BOX = W->geometricBox(Desktop::View::IGeometric::GEOMETRIC_GOAL).round();
+    if (BOX == controls->m_told)
+        return;
+    controls->m_told = BOX;
+    IPC::Socket2::sock()->postEvent({.event = "glasswindow", .data = std::format("{:x},{},{},{},{}", (uintptr_t)W.get(), BOX.x, BOX.y, BOX.w, BOX.h)});
+}
+
 static void onFrame() {
     const auto   NOW = Time::steadyNow();
     const double DT  = std::min(.033, std::chrono::duration<double>(NOW - g->stepped).count());
@@ -636,6 +652,7 @@ static void onFrame() {
         if (!C)
             continue;
         keepOnScreen(C);
+        tellBox(C);
         if ((C->step(DT) || g->dawning) && !C->hidden()) {
             C->damageEntire();
             moved = true;
