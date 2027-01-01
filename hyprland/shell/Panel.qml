@@ -32,10 +32,11 @@ PanelWindow {
         active: root.visible
         focus: true
         opacity: Session.panelProgress
-        sourceComponent: Session.panelShown === "control" ? control : Session.panelShown === "tray" ? tray : Session.panelShown === "sound" ? sound : wifi
+        sourceComponent: Session.panelShown === "control" ? control : Session.panelShown === "tray" ? tray : Session.panelShown === "app" ? app : Session.panelShown === "sound" ? sound : wifi
     }
     Component { id: control; Control {} }
     Component { id: tray; TrayMenu {} }
+    Component { id: app; AppMenuCard {} }
     Component { id: wifi; Menu { kind: "wifi" } }
     Component { id: sound; Menu { kind: "sound" } }
 

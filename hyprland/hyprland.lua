@@ -102,6 +102,7 @@ if hl.plugin.hyprglass then
     hg.layer("glass-dock", { preset = "sheet" })
     hg.layer("glass-overlay", { preset = "sheet" })
     hg.layer("glass-panel", { preset = "sheet" })
+    hg.layer("glass-menu", { preset = "greeter" })
     hg.layer("glass-toasts", { preset = "sheet" })
     hg.layer("glass-landing", { preset = "greeter" })
     hg.layer("glass-volume", { preset = "greeter" })
@@ -113,6 +114,7 @@ hl.layer_rule({ match = { namespace = "glass-landing" }, no_anim = true })
 -- Last is on top: above the overlay, which would take the pointer.
 hl.layer_rule({ match = { namespace = "glass-panel" }, order = -1, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-bar" }, order = -2, no_anim = true })
+hl.layer_rule({ match = { namespace = "glass-menu" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-dock" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = true })
 -- The still picture of a screenshot, and the selection on it: glass above them

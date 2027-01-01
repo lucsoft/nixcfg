@@ -17,7 +17,8 @@ Singleton {
     readonly property var monitor: Hyprland.focusedMonitor
 
     // What has dropped down from the menu bar, over the overlay or without one:
-    // "", "control", "wifi", "sound" or "tray", and where its icon is.
+    // "", "control", "wifi", "sound" or "tray", and where its icon is. "app" is
+    // the menu of a window, AppMenu.qml.
     property string panel: ""
     property string panelShown: ""
     property real panelX: 0

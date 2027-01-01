@@ -40,6 +40,7 @@
 #include <hyprland/src/render/pass/PassElement.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 
+#include "app-menu.hpp"
 #include "appearance.hpp"
 #include "ownBar.hpp"
 #include "shadow.hpp"
@@ -310,6 +311,7 @@ void CControls::updateTitle(double scale) {
         m_title = RENDER(m_titleFull > ROOM ? int(ROOM * scale) : 0);
     m_titleText = TEXT, m_titleScale = scale, m_titleRoom = ROOM;
     m_titleWidth = m_title && ROOM >= 30 ? m_title->m_size.x / scale + 20 : 0;
+    AppMenu::title(W, m_titleWidth);
     if (m_titleWidth > 0)
         g_pHyprRenderer->damageBox(bounds(true).translate(offset()));
 }
@@ -519,6 +521,7 @@ static void onMove(Event::SCallbackInfo& info) {
         }
     }
     const auto HIT = look();
+    AppMenu::hover(HIT.second == TITLE && !g->dragging ? HIT.first->window() : nullptr);
     if (g->dragging)
         return;
     const bool OVER = HIT.first || g->taken;
@@ -705,7 +708,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     auto& events = Event::bus()->m_events;
     auto& on     = g->listeners;
-    on.emplace_back(events.window.open.listen([](PHLWINDOW w) { add(w); }));
+    on.emplace_back(events.window.open.listen([](PHLWINDOW w) { add(w), AppMenu::opened(w); }));
     on.emplace_back(events.window.updateRules.listen([](PHLWINDOW w) {
         for (const auto& c : g->all)
             if (c && c->window() == w)
@@ -730,12 +733,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     for (const auto& m : State::monitorState()->monitors())
         g_pHyprRenderer->damageMonitor(m);
     Appearance::init(onAppearance);
+    AppMenu::init(handle, on);
 
     return {"glass-controls", "Liquid Glass window controls", "lucsoft", "1.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     Appearance::exit();
+    AppMenu::exit();
     setOver(false);
     g_pHyprRenderer->context().m_pass.removeAllOfType(PASS);
     for (const auto& m : State::monitorState()->monitors())

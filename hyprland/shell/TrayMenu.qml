@@ -1,6 +1,5 @@
 import QtQuick
 import Quickshell
-import Quickshell.Widgets
 
 // The menu of a tray program, under its icon. A submenu takes its place.
 Item {
@@ -19,31 +18,6 @@ Item {
     Instantiator { model: root.path; delegate: QsMenuOpener { required property var modelData; menu: modelData } }
     QsMenuOpener { id: top; menu: Session.tray?.menu ?? null }
     QsMenuOpener { id: opener; menu: root.path.length ? root.path[root.path.length - 1] : top.menu }
-
-    component Entry: MouseArea {
-        id: entry
-        property string text
-        property string mark
-        property string picture
-        property bool more: false
-        width: parent.width
-        height: 34
-        hoverEnabled: true
-        opacity: enabled ? 1 : 0.4
-        readonly property real wanted: label.implicitWidth + label.x + (more ? 40 : 18)
-        Rectangle { anchors.fill: parent; radius: 14; color: entry.containsMouse && entry.enabled ? Theme.hover : "transparent" }
-        Symbol { x: 12; anchors.verticalCenter: parent.verticalCenter; size: 14; visible: !!entry.mark; name: entry.mark }
-        IconImage { x: 11; anchors.verticalCenter: parent.verticalCenter; width: 16; height: 16; visible: !entry.mark && !!entry.picture; source: entry.picture }
-        Label {
-            id: label
-            x: root.marks || root.path.length ? 36 : 14
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(implicitWidth, parent.width - x - (entry.more ? 34 : 12))
-            text: entry.text
-            textFormat: Text.PlainText
-        }
-        Symbol { anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter } size: 12; visible: entry.more; name: "go-next-symbolic" }
-    }
 
     Glass {
         id: card
@@ -64,7 +38,7 @@ Item {
             Column {
                 id: rows
                 width: parent.width
-                Entry { visible: root.path.length > 0; mark: "go-previous-symbolic"; text: root.path[root.path.length - 1]?.text ?? ""; onClicked: root.back() }
+                MenuEntry { visible: root.path.length > 0; inset: true; mark: "go-previous-symbolic"; text: root.path[root.path.length - 1]?.text ?? ""; onClicked: root.back() }
                 Label { visible: !root.entries.length; height: 34; x: 14; verticalAlignment: Text.AlignVCenter; color: Theme.muted; text: Theme.tr("No menu", "Kein Menü") }
                 Repeater {
                     model: root.entries
@@ -77,7 +51,8 @@ Item {
                         Component { id: line; Item { height: 11; Rectangle { anchors.centerIn: parent; width: parent.width - 24; height: 1; color: Theme.line } } }
                         Component {
                             id: entry
-                            Entry {
+                            MenuEntry {
+                                inset: root.marks || root.path.length > 0
                                 text: slot.modelData.text
                                 enabled: slot.modelData.enabled
                                 more: slot.modelData.hasChildren

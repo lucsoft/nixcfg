@@ -18,7 +18,7 @@ PanelWindow {
     readonly property bool here: monitor === Session.monitor
     readonly property bool peeking: Session.peeking === modelData
     readonly property bool leftShown: leftRoom.free || peeking || (covered && here)
-    readonly property bool rightShown: rightRoom.free || peeking || ((covered || Session.panel !== "") && here)
+    readonly property bool rightShown: rightRoom.free || peeking || ((covered || !["", "app"].includes(Session.panel)) && here)
 
     Room {
         id: leftRoom

@@ -10,6 +10,12 @@ let
     text = builtins.readFile ./render-icons.sh;
   };
 
+  app-menu = pkgs.writeShellApplication {
+    name = "glass-app-menu";
+    runtimeInputs = [ pkgs.gjs ];
+    text = "exec gjs -m ${./app-menu.js}";
+  };
+
   # Qt loads only compiled shaders.
   qml = pkgs.runCommand "glass-shell-qml" { nativeBuildInputs = [ pkgs.qt6.qtshadertools ]; } ''
     cp -r ${./shell} $out
@@ -21,7 +27,7 @@ let
 
   shell = pkgs.writeShellApplication {
     name = "glass-shell";
-    runtimeInputs = [ render-icons pkgs.dconf pkgs.wl-clipboard pkgs.xdg-utils pkgs.adwaita-icon-theme ];
+    runtimeInputs = [ render-icons app-menu pkgs.hyprland pkgs.dconf pkgs.wl-clipboard pkgs.xdg-utils pkgs.adwaita-icon-theme ];
     text = ''
       export QT_QPA_PLATFORM=wayland
       export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-}:${pkgs.adwaita-icon-theme}/share"

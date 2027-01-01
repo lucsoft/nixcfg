@@ -181,7 +181,11 @@ format. Web wallpapers do not work there, only scenes and videos.
 Title and window buttons are glass drawn by our own plugin,
 `hyprland/controls/`, which also draws the shadow of floating windows. The glass
 follows the system's `color-scheme`, light or dark, and so does the shell
-(`shell/Appearance.qml`). It uses Hyprland's internal headers, so a nixpkgs update
+(`shell/Appearance.qml`). The plugin also offers KDE's appmenu protocol, so
+that programs hand over their File/Edit/View menus: `hyprland/app-menu.js` reads
+them over D-Bus and the shell shows them next to the title, on Alt or hover. An
+Electron program does that only if it finds `libdbusmenu-glib`. It uses
+Hyprland's internal headers, so a nixpkgs update
 that moves Hyprland can break its build.
 
 `--file` matters: without it `nixos-rebuild` falls back to

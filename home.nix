@@ -194,7 +194,11 @@ in
       name = "signal-desktop";
       paths = [ signal-desktop ];
       nativeBuildInputs = [ makeWrapper ];
-      postBuild = "wrapProgram $out/bin/signal-desktop --add-flags --password-store=gnome-libsecret";
+      # It loads libdbusmenu by name to hand its menu to hyprland/shell/AppMenu.qml.
+      postBuild = ''
+        wrapProgram $out/bin/signal-desktop --add-flags --password-store=gnome-libsecret \
+          --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libdbusmenu ]}
+      '';
     })
     unstable.gnome-secrets   # 26.11 ships pykcs11 1.5.18, which fails on Python 3.14
     ardia
