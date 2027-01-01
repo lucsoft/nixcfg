@@ -43,7 +43,7 @@
 using namespace Render::GL;
 
 // Logical pixels. The width puts the outer buttons in the middle of the round ends.
-constexpr double SMALL = 22, LARGE = 36, STEP = 34, WIDTH = 2 * STEP + LARGE, MARGIN = 16, NEAR = 30;
+constexpr double SMALL = 22, LARGE = 36, STEP = 34, WIDTH = 2 * STEP + LARGE, MARGIN = 16;
 constexpr double GAP = 9;      // what a tiled window leaves free above it
 constexpr double FREE = 3;     // between the glass and the top of the screen
 constexpr int    FONT = 11;
@@ -193,19 +193,12 @@ class CControls : public IHyprWindowDecoration {
         return NONE;
     }
 
-    bool isNear(Vector2D p) const {
-        p = p - offset();
-        const auto BOX = box();
-        return p.x > BOX.x - 6 && p.x < BOX.x + BOX.w + 6 && std::abs(p.y - middle(LARGE)) < NEAR;
-    }
-
-    // Returns whether anything still has to move.
-    void aim(bool near, eButton button, bool pressed) {
+    void aim(eButton button, bool pressed) {
         auto&      s       = m_springs;
-        const bool HOT     = near && button < TITLE && s.size.value > .5;
-        s.size.target      = near;
+        const bool OVER    = button < TITLE, HOT = OVER && s.size.value > .5;
+        s.size.target      = OVER;
         s.grow.target      = HOT;
-        s.press.target     = pressed && button < TITLE;
+        s.press.target     = pressed && OVER;
         s.lit.target       = HOT;
         s.red.target       = HOT && button == CLOSE;
         s.leanX.target     = 0;
@@ -290,7 +283,7 @@ void CControls::updateTitle(double scale) {
     const auto   W    = window();
     const auto&  TEXT = W->metadata().title();
     // The size it is going to have: no new text on every frame of an animation.
-    const double ROOM = std::min(360., W->size(Desktop::View::IGeometric::GEOMETRIC_GOAL).x - 2 * MARGIN - WIDTH - 12 - 20);
+    const double ROOM = std::min(560., W->size(Desktop::View::IGeometric::GEOMETRIC_GOAL).x - 2 * MARGIN - WIDTH - 12 - 20);
     if (TEXT == m_titleText && scale == m_titleScale && (ROOM == m_titleRoom || (m_titleFull <= ROOM && m_titleFull <= m_titleRoom)))
         return;
 
@@ -469,20 +462,20 @@ static std::pair<SP<CControls>, eButton> look() {
         const auto C = REF.lock();
         if (!C || C->hidden())
             continue;
-        const auto W    = C->window();
-        bool       near = !BUSY && C->isNear(P) && (!g_pSeatManager->m_seatGrab || g_pSeatManager->m_seatGrab->accepts(W->wlSurface()->resource())) && reachable(W, P);
-        if (near && !layer)
+        const auto W      = C->window();
+        const bool OTHER  = g->pressed && g->pressed.get() != C.get();
+        auto       button = BUSY || OTHER ? NONE : C->buttonAt(P);
+        if (button != NONE && ((g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(W->wlSurface()->resource())) || !reachable(W, P)))
+            button = NONE;
+        if (button != NONE && !layer)
             layer = layerAt(P);
-        near                 = near && !*layer;
-        const auto BUTTON    = near ? C->buttonAt(P) : NONE;
-        const bool PRESSED   = g->pressed && g->pressed.get() == C.get();
-        if (g->pressed && !PRESSED)
-            near = false;
-        C->aim(near, BUTTON, PRESSED && g->pressedButton == BUTTON);
+        if (button != NONE && *layer)
+            button = NONE;
+        C->aim(button, g->pressed && !OTHER && g->pressedButton == button);
         if (C->m_moving)
             C->damageEntire();
-        if (near && BUTTON != NONE && (!hit.first || rank(W) >= rank(hit.first->window())))
-            hit = {C, BUTTON};
+        if (button != NONE && (!hit.first || rank(W) >= rank(hit.first->window())))
+            hit = {C, button};
     }
     return hit;
 }
