@@ -95,7 +95,7 @@ if hl.plugin.hyprglass then
     hg.preset("backdrop", {
         inherits = "clear", xray = true, blur_strength = 0,
         dark = backdrop, light = backdrop,
-        refraction_strength = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
+        refraction_strength = 0, lens_distortion = 0, fresnel_strength = 0, specular_strength = 0, chromatic_aberration = 0,
     })
     hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.01, mask_feather = 0.05 })
     hg.layer("glass-bar", { preset = "greeter" })
