@@ -14,7 +14,9 @@ let
   qml = pkgs.runCommand "glass-shell-qml" { nativeBuildInputs = [ pkgs.qt6.qtshadertools ]; } ''
     cp -r ${./shell} $out
     chmod +w $out
-    qsb --glsl "300 es,330" -o $out/rim.frag.qsb $out/rim.frag
+    for shader in $out/*.frag; do
+      qsb --glsl "300 es,330" -o $shader.qsb $shader
+    done
   '';
 
   shell = pkgs.writeShellApplication {

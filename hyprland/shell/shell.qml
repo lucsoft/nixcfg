@@ -14,6 +14,7 @@ ShellRoot {
     Variants { model: Quickshell.screens; Corner {} }
     Variants { model: Quickshell.screens; Corner { right: true } }
     Toasts {}
+    Landing {}
     VolumePopup { id: volume }
 
     // Bound in hyprland.lua through hl.dsp.global. Super is a release bind, and

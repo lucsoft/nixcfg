@@ -10,9 +10,10 @@ hl.env("NIXOS_OZONE_WL", "1")
 hl.env("XCURSOR_THEME", "Adwaita")
 hl.env("XCURSOR_SIZE", "24")
 
+local gaps_in, gaps_out, border = 5, 10, 1
 hl.config({
     general = {
-        gaps_in = 5, gaps_out = 10, border_size = 1, layout = "dwindle", resize_on_border = true,
+        gaps_in = gaps_in, gaps_out = gaps_out, border_size = border, layout = "dwindle", resize_on_border = true,
         col = { active_border = "rgba(ffffff8c)", inactive_border = "rgba(00000000)" },
     },
     decoration = {
@@ -21,7 +22,8 @@ hl.config({
         shadow = { enabled = true, range = 24, render_power = 3, color = "rgba(00000066)" },
         blur = { enabled = true, size = 8, passes = 3 },
     },
-    dwindle = { preserve_split = true },
+    -- A dragged window goes to whichever side of another the pointer is on.
+    dwindle = { preserve_split = true, precise_mouse_move = true },
     input = { kb_layout = "de", kb_variant = "nodeadkeys", numlock_by_default = true, follow_mouse = 2 },
     misc = {
         disable_hyprland_logo = true,
@@ -87,15 +89,102 @@ if hl.plugin.hyprglass then
     hg.layer("glass-overlay", { preset = "sheet" })
     hg.layer("glass-panel", { preset = "sheet" })
     hg.layer("glass-toasts", { preset = "sheet" })
+    hg.layer("glass-landing", { preset = "greeter" })
     hg.layer("glass-volume", { preset = "greeter" })
     hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha" })
 end
 
 hl.layer_rule({ match = { namespace = "glass-backdrop" }, order = 1 })
+hl.layer_rule({ match = { namespace = "glass-landing" }, no_anim = true })
 -- Last is on top: above the overlay, which would take the pointer.
 hl.layer_rule({ match = { namespace = "glass-panel" }, order = -1, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-bar" }, order = -2, no_anim = true })
 hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = true })
+
+-- Dragging -------------------------------------------------------------------
+
+-- Tells the shell where a dragged tiled window would land, for
+-- shell/Landing.qml. The same sums as Hyprland's dwindle layout: the tile
+-- nearest to the pointer, halved on the side the pointer is on.
+local function landing(window, pointer)
+    local monitor, reserved = window.monitor, window.monitor.reserved
+    local area = {
+        left = monitor.x + reserved.left + gaps_out, right = monitor.x + monitor.width / monitor.scale - reserved.right - gaps_out,
+        top = monitor.y + reserved.top + gaps_out, bottom = monitor.y + monitor.height / monitor.scale - reserved.bottom - gaps_out,
+    }
+    -- A tile includes the gap to its neighbours, but not the one to the screen.
+    local function pad(box, by)
+        if math.abs(box.left - area.left) > 2 then box.left = box.left - by end
+        if math.abs(box.right - area.right) > 2 then box.right = box.right + by end
+        if math.abs(box.top - area.top) > 2 then box.top = box.top - by end
+        if math.abs(box.bottom - area.bottom) > 2 then box.bottom = box.bottom + by end
+        return box
+    end
+    local tile, least
+    for _, other in ipairs(window.workspace:get_windows()) do
+        if other.address ~= window.address and other.mapped and not other.floating and not other.hidden then
+            local at, size = other.at, other.size
+            local box = pad({
+                left = at.x - border, right = at.x + size.x + border,
+                top = at.y - border, bottom = at.y + size.y + border,
+            }, gaps_in)
+            local x = math.max(box.left - pointer.x, 0, pointer.x - box.right)
+            local y = math.max(box.top - pointer.y, 0, pointer.y - box.bottom)
+            if not least or x * x + y * y < least then tile, least = box, x * x + y * y end
+        end
+    end
+    if not tile then return area end
+    local middle = { x = (tile.left + tile.right) / 2, y = (tile.top + tile.bottom) / 2 }
+    local x, y = pointer.x - middle.x, pointer.y - middle.y
+    if math.abs(y) * (tile.right - tile.left) < math.abs(x) * (tile.bottom - tile.top) then
+        tile[x > 0 and "left" or "right"] = middle.x
+    else
+        tile[y > 0 and "top" or "bottom"] = middle.y
+    end
+    return pad(tile, -gaps_in)
+end
+
+local dragged, before, told
+local function tell(text)
+    if text ~= told then hl.dispatch(hl.dsp.event("landing " .. text)) end
+    told = text
+end
+local follow
+local function stop()
+    dragged, before = nil, nil
+    follow:set_enabled(false)
+    tell("")
+end
+follow = hl.timer(function()
+    local window = dragged and hl.get_window("address:" .. dragged)
+    if not window or not window.floating then return stop() end
+    local pointer, at, size = hl.get_cursor_pos(), window.at, window.size
+    local now = { x = pointer.x - at.x, y = pointer.y - at.y, px = pointer.x, py = pointer.y, at = at }
+    if before and now.px == before.px and now.py == before.py then return end
+    local first = not before
+    before = before or now
+    if first then return end
+    -- Floated by key, or dropped and still floating: it stays behind.
+    if math.abs(now.x - before.x) > 2 or math.abs(now.y - before.y) > 2 then return stop() end
+    before.px, before.py = now.px, now.py
+    -- Far enough to tell the two apart.
+    before.far = before.far or math.abs(at.x - before.at.x) > 6 or math.abs(at.y - before.at.y) > 6
+    if not before.far then return end
+    local monitor, box = window.monitor, landing(window, pointer)
+    tell(string.format("%s %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f", monitor.name,
+        box.left - monitor.x, box.top - monitor.y, box.right - box.left, box.bottom - box.top,
+        at.x - monitor.x - border, at.y - monitor.y - border, size.x + 2 * border, size.y + 2 * border))
+end, { timeout = 7, type = "repeat" })
+follow:set_enabled(false)
+-- Hyprland floats a tiled window for as long as it is dragged.
+hl.on("window.update_state", function(window, changes)
+    if changes.float then
+        dragged, before = window.address, nil
+        follow:set_enabled(true)
+    elseif changes.float == false and window.address == dragged then
+        stop()
+    end
+end)
 
 -- Games ----------------------------------------------------------------------
 
