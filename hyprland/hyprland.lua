@@ -14,13 +14,12 @@ local gaps_in, gaps_out, border = 5, 10, 1
 hl.config({
     general = {
         gaps_in = gaps_in, gaps_out = gaps_out, border_size = border, layout = "dwindle", resize_on_border = true,
-        col = { active_border = "rgba(ffffff8c)", inactive_border = "rgba(00000000)" },
+        col = { active_border = "rgba(ffffff40)", inactive_border = "rgba(00000000)" },
     },
     decoration = {
         rounding = 14,
         rounding_power = 2.4,
-        -- Near to a Gaussian of 30 px: it fades out far away, and lies below.
-        shadow = { enabled = true, range = 90, render_power = 3, offset = { 0, 18 }, color = "rgba(00000052)", color_inactive = "rgba(00000033)" },
+        shadow = { enabled = false }, -- controls/ draws a softer one
         blur = { enabled = true, size = 8, passes = 3 },
     },
     -- A dragged window goes to whichever side of another the pointer is on.
@@ -105,11 +104,12 @@ hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = tr
 -- Windows --------------------------------------------------------------------
 
 -- Title and buttons as glass on the top edge, for windows without a title bar
--- of their own. It also keeps floating windows from leaving at the top.
+-- of their own, and the shadow of floating ones. It also keeps those from
+-- leaving at the top.
 hl.plugin.load("@controls@/lib/libglass-controls.so")
 
--- Between tiles there is no room for a soft shadow.
-hl.window_rule({ match = { float = false }, no_shadow = true })
+-- Floating windows always have an edge; of tiled ones only the focused one.
+hl.window_rule({ match = { float = true, focus = false }, border_color = "rgba(ffffff24)" })
 
 -- Where every window floats, a new one does too. The rule has to be in place
 -- before it opens, or it would be tiled for a moment.

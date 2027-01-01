@@ -1,6 +1,6 @@
 # Liquid Glass window controls: a title and three buttons on the top edge of
 # every window that has no title bar of its own. Drawn inside the compositor,
-# because the glass bends what is behind it.
+# because the glass bends what is behind it. Floating windows get a shadow too.
 
 { lib, hyprlandPlugins }:
 
@@ -11,7 +11,7 @@ hyprlandPlugins.mkHyprlandPlugin {
 
   buildPhase = ''
     runHook preBuild
-    { echo 'R"glsl('; cat glass.frag; echo ')glsl"'; } > glass.frag.inc
+    for shader in *.frag; do { echo 'R"glsl('; cat $shader; echo ')glsl"'; } > $shader.inc; done
     $CXX -std=c++2b -O2 -Wall -Wno-narrowing -shared -fPIC -fno-gnu-unique *.cpp -o libglass-controls.so \
       $(pkg-config --cflags hyprland pixman-1 libdrm libinput libudev wayland-server xkbcommon)
     runHook postBuild

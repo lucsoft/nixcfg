@@ -39,6 +39,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include "ownBar.hpp"
+#include "shadow.hpp"
 
 using namespace Render::GL;
 
@@ -111,11 +112,17 @@ class CControls : public IHyprWindowDecoration {
             std::erase_if(g->all, [this](const auto& o) { return !o || o.get() == this; });
     }
 
-    SDecorationPositioningInfo getPositioningInfo() override { return {}; }
+    // Not room that is taken, but what has to be redrawn when the window moves.
+    SDecorationPositioningInfo getPositioningInfo() override {
+        SDecorationPositioningInfo info;
+        info.policy         = DECORATION_POSITION_ABSOLUTE;
+        info.desiredExtents = {{20, 64}, {34, 0}};
+        return info;
+    }
     void                       onPositioningReply(const SDecorationPositioningReply&) override {}
     eDecorationType            getDecorationType() override { return DECORATION_CUSTOM; }
     eDecorationLayer           getDecorationLayer() override { return DECORATION_LAYER_OVER; }
-    uint64_t                   getDecorationFlags() override { return 0; }
+    uint64_t                   getDecorationFlags() override { return DECORATION_NON_SOLID; }
     std::string                getDisplayName() override { return PASS; }
     void                       updateWindow(PHLWINDOW) override {}
     void                       draw(Render::CRenderContext& ctx, PHLMONITOR monitor, const float& a, const Render::SWindowRenderPresentation& presentation) override;
@@ -283,7 +290,7 @@ void CControls::updateTitle(double scale) {
     const auto   W    = window();
     const auto&  TEXT = W->metadata().title();
     // The size it is going to have: no new text on every frame of an animation.
-    const double ROOM = std::min(560., W->size(Desktop::View::IGeometric::GEOMETRIC_GOAL).x - 2 * MARGIN - WIDTH - 12 - 20);
+    const double ROOM = W->size(Desktop::View::IGeometric::GEOMETRIC_GOAL).x - 2 * MARGIN - WIDTH - 12 - 20;
     if (TEXT == m_titleText && scale == m_titleScale && (ROOM == m_titleRoom || (m_titleFull <= ROOM && m_titleFull <= m_titleRoom)))
         return;
 
@@ -628,6 +635,7 @@ static void onFrame() {
     }
     if (moved)
         look();
+    Shadow::step(DT);
 }
 
 // What is damaged before a frame is drawn belongs to that frame: ask for the next.
@@ -636,6 +644,7 @@ static void afterFrame() {
         if (const auto C = REF.lock(); C && C->m_moving)
             C->damageEntire();
     }
+    Shadow::askForNext();
 }
 
 static void add(PHLWINDOW w) {
@@ -644,6 +653,7 @@ static void add(PHLWINDOW w) {
     auto controls = makeShared<CControls>(w);
     g->all.emplace_back(controls);
     HyprlandAPI::addWindowDecoration(g->handle, w, controls);
+    Shadow::add(g->handle, w);
 }
 
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
@@ -695,5 +705,6 @@ APICALL EXPORT void PLUGIN_EXIT() {
     for (const auto& m : State::monitorState()->monitors())
         g_pHyprRenderer->damageMonitor(m);
     g_pHyprOpenGL->makeEGLCurrent();
+    Shadow::exit();
     g.reset();
 }
