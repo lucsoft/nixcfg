@@ -103,11 +103,12 @@ in
     glass-rfkill = service "Bluetooth and airplane mode for GNOME Settings" "${pkgs.gnome-settings-daemon}/libexec/gsd-rfkill";
   };
 
+  xdg.dataFile."icons/hicolor/scalable/apps/switch-desktop.svg".source = ./switch-desktop.svg;
   xdg.desktopEntries.switch-desktop = {
     name = "Switch Desktop";
     comment = "Log out and use the other desktop, GNOME or Hyprland, from the next login on";
     exec = "switch-desktop";
-    icon = "preferences-desktop-display";
+    icon = "switch-desktop";
     categories = [ "System" ];
   };
 }

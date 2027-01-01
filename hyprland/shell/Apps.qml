@@ -25,7 +25,7 @@ Singleton {
     function icon(entry: var): string {
         if (!rendered) return "";
         if (rendered[entry?.icon]) return `file://${iconCache}/${entry.icon}.png`;
-        return Quickshell.iconPath(entry?.icon ?? "", "application-x-executable");
+        return Quickshell.iconPath(entry?.icon ?? "", true) || Qt.resolvedUrl("app.svg");
     }
     function forWindow(appId: string): var {
         // Naming `all` makes bindings look again once the entries are loaded.
