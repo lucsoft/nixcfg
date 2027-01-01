@@ -96,8 +96,8 @@ void main() {
 
     // Dark glass dims bright things and lifts black a little, light glass lifts
     // all of it, so that the ink stays readable on both.
-    float l = dot(c.rgb, LUMA), dim = 1. - l * mix(.4, .62, smoothstep(.35, .7, luma));
-    vec3 night = mix(vec3(l), c.rgb, 1.3 + .3 * (1. - dim)) * dim + .115 * c.a;
+    float l = dot(c.rgb, LUMA), dim = .94 * (1. - l * mix(.5, .68, smoothstep(.35, .7, luma)));
+    vec3 night = mix(vec3(l), c.rgb, 1.3 + .3 * (1. - dim)) * dim + .07 * c.a;
     vec3 noon = (mix(vec3(l), c.rgb, 1.25) * .58 + .4 * c.a) * .8 + .2 * c.a;
     c.rgb = mix(night, noon, day);
 
