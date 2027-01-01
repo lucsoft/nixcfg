@@ -37,6 +37,7 @@ float box(vec2 p, vec2 a, vec2 b, float r) {
 float ink(float d, float unit) { return clamp(.5 - d * unit, 0., 1.); }
 
 float floating(vec2 p, float u) {
+    p += vec2(.3, .4);
     float back = ink(abs(box(p, vec2(-6., -5.), vec2(2.8, 2.2), 2.) + .8) - .8, u) * .6;
     back *= 1. - ink(box(p, vec2(-2.6, -1.8), vec2(6.6, 5.8), 2.6), u);
     return max(back, ink(box(p, vec2(-1.6, -.8), vec2(6.2, 5.4), 2.), u));

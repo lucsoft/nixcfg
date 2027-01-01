@@ -42,8 +42,8 @@
 
 using namespace Render::GL;
 
-// Logical pixels.
-constexpr double SMALL = 22, LARGE = 36, STEP = 34, WIDTH = 3 * STEP + 6, MARGIN = 16, NEAR = 30;
+// Logical pixels. The width puts the outer buttons in the middle of the round ends.
+constexpr double SMALL = 22, LARGE = 36, STEP = 34, WIDTH = 2 * STEP + LARGE, MARGIN = 16, NEAR = 30;
 constexpr double GAP = 9;      // what a tiled window leaves free above it
 constexpr double FREE = 3;     // between the glass and the top of the screen
 constexpr int    FONT = 11;
