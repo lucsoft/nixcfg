@@ -11,7 +11,7 @@ Row {
         delegate: MouseArea {
             id: item
             required property var modelData
-            readonly property bool current: Session.mode === "tray" && Session.tray === modelData
+            readonly property bool current: Session.panel === "tray" && Session.tray === modelData
             function start(): void { Session.close(); modelData.activate(); }
             width: 32; height: 32
             hoverEnabled: true

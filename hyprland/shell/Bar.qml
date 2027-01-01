@@ -12,7 +12,9 @@ PanelWindow {
     readonly property var monitor: Hyprland.monitorFor(modelData)
     readonly property var workspace: monitor?.activeWorkspace
     readonly property bool empty: (workspace?.toplevels.values.length ?? 0) === 0
-    readonly property bool overlay: ["overview", "launchpad", "control", "tray"].includes(Session.mode)
+    // These hide the desktop and its big clock.
+    readonly property bool covered: ["overview", "launchpad"].includes(Session.mode)
+    readonly property bool overlay: covered || Session.panel !== ""
     readonly property bool peeking: Session.peeking === modelData
     readonly property bool shown: empty || peeking || (overlay && monitor === Session.monitor)
 
@@ -28,7 +30,7 @@ PanelWindow {
     // Called out by the pointer, it is one strip: on the way to an icon the
     // pointer must not leave it.
     mask: Region {
-        width: root.peeking && !Session.mode ? root.width : 0
+        width: root.peeking && !Session.mode && !Session.panel ? root.width : 0
         height: root.implicitHeight
         regions: [
             Region { x: left.x; y: left.y; width: left.width; height: left.height },
@@ -96,29 +98,13 @@ PanelWindow {
             id: right
             anchors { right: parent.right; rightMargin: 14 }
             y: 12
-            width: rightRow.implicitWidth + 32
+            width: status.width + 6
             height: 38
             radius: height / 2
-
-            color: area.containsMouse ? Theme.raised : Theme.glass
-            MouseArea {
-                id: area
-                anchors.fill: parent
-                hoverEnabled: true
-                onClicked: Session.toggle("control")
-                onWheel: event => Audio.step(Math.sign(event.angleDelta.y) * 0.05)
-            }
-            RowLayout {
-                id: rightRow
+            Status {
+                id: status
                 anchors.centerIn: parent
-                spacing: 16
-                Status {}
-                Label {
-                    // The desktop has the big clock already.
-                    visible: !root.empty || root.overlay
-                    text: Qt.locale().toString(clock.date, Theme.tr("ddd MMM d  h:mm", "ddd d. MMM  HH:mm"))
-                    font.weight: Font.Medium
-                }
+                time: !root.empty || root.covered ? Qt.locale().toString(clock.date, Theme.tr("ddd MMM d  h:mm", "ddd d. MMM  HH:mm")) : ""
             }
         }
     }

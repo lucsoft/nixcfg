@@ -12,7 +12,7 @@ Item {
 
     focus: true
     Component.onCompleted: forceActiveFocus()
-    Keys.onEscapePressed: path.length ? back() : Session.close()
+    Keys.onEscapePressed: path.length ? back() : Session.closePanel()
     Connections { target: Session; function onTrayChanged(): void { root.path = []; } }
 
     // Every level stays open, or the program may take its submenu back.
@@ -48,7 +48,7 @@ Item {
     Glass {
         id: card
         readonly property real wanted: { let most = 180; for (const row of rows.children) most = Math.max(most, row.wanted ?? 0); return Math.min(420, most); }
-        x: Math.max(14, Math.min(root.width - width - 14, Session.trayX - width / 2))
+        x: Math.max(14, Math.min(root.width - width - 14, Session.panelX - width / 2))
         y: 62
         width: wanted + 16
         height: Math.min(rows.height + 16, root.height - y - 14)
@@ -86,7 +86,7 @@ Item {
                                 onClicked: {
                                     if (more) { root.path = [...root.path, slot.modelData]; return; }
                                     slot.modelData.triggered();
-                                    Session.close();
+                                    Session.closePanel();
                                 }
                             }
                         }

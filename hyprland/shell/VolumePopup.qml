@@ -6,7 +6,7 @@ import Quickshell.Wayland
 PanelWindow {
     id: root
     property bool open: false
-    function show(): void { if (Session.mode === "control") return; open = true; hide.restart(); }
+    function show(): void { if (["control", "sound"].includes(Session.panel)) return; open = true; hide.restart(); }
 
     screen: Quickshell.screens.find(screen => screen.name === Session.monitor?.name) ?? null
     WlrLayershell.namespace: "glass-volume"

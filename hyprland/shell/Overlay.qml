@@ -3,7 +3,7 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
 
-// The one surface that takes the keyboard, with whichever overlay is open.
+// Takes the keyboard, with whichever overlay is open. Panel.qml goes over it.
 PanelWindow {
     id: root
     required property var modelData
@@ -15,7 +15,7 @@ PanelWindow {
     function hold(): void { held = true; release.restart(); }
     Timer { id: release; interval: 80; onTriggered: root.held = false }
     onVisibleChanged: hold()
-    Connections { target: Session; function onModeChanged(): void { if (Session.mode) root.hold(); } }
+    Connections { target: Session; function onModeChanged(): void { if (Session.mode) root.hold(); } function onPanelChanged(): void { if (Session.mode && !Session.panel) root.hold(); } }
     Connections {
         target: root.monitor
         function onActiveWorkspaceChanged(): void { if (Session.mode) root.hold(); }
@@ -34,7 +34,7 @@ PanelWindow {
     screen: modelData
     WlrLayershell.namespace: "glass-overlay"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: !Session.mode ? WlrKeyboardFocus.None : held ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: !Session.mode || Session.panel ? WlrKeyboardFocus.None : held ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
     exclusionMode: ExclusionMode.Ignore
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
@@ -47,14 +47,12 @@ PanelWindow {
         anchors.fill: parent
         active: root.visible
         focus: true
-        sourceComponent: Session.shown === "launchpad" ? launchpad : Session.shown === "spotlight" ? spotlight : Session.shown === "control" ? control : Session.shown === "tray" ? tray : overview
+        sourceComponent: Session.shown === "launchpad" ? launchpad : Session.shown === "spotlight" ? spotlight : overview
         opacity: Session.shown === "overview" ? 1 : Session.prepared ? 0 : Session.progress
         scale: Session.shown === "launchpad" ? 1.08 - 0.08 * Session.progress : 1
     }
     Component { id: launchpad; Launchpad {} }
     Component { id: spotlight; Spotlight {} }
-    Component { id: control; Control {} }
-    Component { id: tray; TrayMenu {} }
     Component {
         id: overview
         Overview {

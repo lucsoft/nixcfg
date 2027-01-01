@@ -3,11 +3,11 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 
-// Which overlay is open, and on which monitor.
+// Which overlay and which panel are open, and on which monitor.
 Singleton {
     id: root
 
-    // "", "overview", "launchpad", "spotlight", "control" or "tray"
+    // "", "overview", "launchpad" or "spotlight"
     property string mode: ""
     property string query: ""
     // What is on screen: the overview stays until its windows are back in place.
@@ -16,14 +16,28 @@ Singleton {
     onProgressChanged: if (progress === 0 && !mode) shown = ""
     readonly property var monitor: Hyprland.focusedMonitor
 
-    // Whose menu "tray" shows, and where its icon is.
+    // What has dropped down from the menu bar, over the overlay or without one:
+    // "", "control", "wifi", "sound" or "tray", and where its icon is.
+    property string panel: ""
+    property string panelShown: ""
+    property real panelX: 0
+    property real panelProgress: panel !== "" ? 1 : 0
+    Behavior on panelProgress { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+    onPanelChanged: if (panel) panelShown = panel
+    onPanelProgressChanged: if (panelProgress === 0 && !panel) panelShown = ""
+    function drop(next: string, x: real): void {
+        if (panel === next) { closePanel(); return; }
+        panelX = x;
+        panel = next;
+    }
+    function closePanel(): void { panel = ""; }
+
+    // Whose menu "tray" shows.
     property var tray: null
-    property real trayX: 0
     function menu(item: var, x: real): void {
-        if (mode === "tray" && tray === item) { close(); return; }
+        const again = panel === "tray" && tray !== item;
         tray = item;
-        trayX = x;
-        open("tray");
+        if (again) panelX = x; else drop("tray", x);
     }
 
     // The screen whose menu bar the pointer has called out. It goes a moment
@@ -48,7 +62,7 @@ Singleton {
     property bool prepared: false
     Timer { id: unused; interval: 800; onTriggered: root.prepared = false }
     function prepare(): void {
-        if (shown || prepared) return;
+        if (shown || panelShown || prepared) return;
         Hyprland.refreshToplevels();
         ready = false;
         prepared = true;
@@ -59,10 +73,11 @@ Singleton {
         Hyprland.refreshToplevels();
         if (next === "overview" && progress === 0 && !prepared) ready = false;
         query = text;
+        panel = "";
         mode = next;
         prepared = false;
     }
-    function close(): void { mode = ""; query = ""; ready = true; }
+    function close(): void { mode = ""; query = ""; panel = ""; ready = true; }
     function toggle(next: string): void { mode === next ? close() : open(next); }
 
     // Detached into its own scope, so restarting the shell keeps apps alive.

@@ -1,6 +1,7 @@
 import QtQuick
 
-// A switch in the control center. The arrow opens the list behind it.
+// A switch in the control center. With `more` behind it, only its icon switches,
+// and the rest opens that.
 Glass {
     id: root
     property string icon
@@ -8,7 +9,6 @@ Glass {
     property string detail
     property bool on: false
     property bool more: false
-    property bool expanded: false
     signal toggled
     signal expand
 
@@ -17,7 +17,7 @@ Glass {
     color: area.containsMouse ? Theme.raised : Theme.card
     Behavior on color { ColorAnimation { duration: 120 } }
 
-    MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; onClicked: root.toggled() }
+    MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; onClicked: root.more ? root.expand() : root.toggled() }
     Rectangle {
         id: badge
         anchors { left: parent.left; leftMargin: 11; verticalCenter: parent.verticalCenter }
@@ -25,6 +25,7 @@ Glass {
         color: root.on ? Theme.text : Theme.hover
         Behavior on color { ColorAnimation { duration: 160 } }
         Symbol { anchors.centerIn: parent; size: 18; name: root.icon; color: root.on ? "#1c1c1c" : Theme.text }
+        MouseArea { anchors { fill: parent; margins: -8 } enabled: root.more; onClicked: root.toggled() }
     }
     Column {
         anchors { left: badge.right; leftMargin: 10; right: parent.right; rightMargin: root.more ? 32 : 16; verticalCenter: parent.verticalCenter }
@@ -32,17 +33,10 @@ Glass {
         Label { width: parent.width; text: root.title; font.weight: Font.DemiBold }
         Label { width: parent.width; text: root.detail; color: Theme.muted; font.pixelSize: 12 }
     }
-    MouseArea {
+    Symbol {
         visible: root.more
-        anchors { right: parent.right; top: parent.top; bottom: parent.bottom }
-        width: 40
-        onClicked: root.expand()
-        Symbol {
-            anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
-            size: 14
-            name: "go-next-symbolic"
-            rotation: root.expanded ? 90 : 0
-            Behavior on rotation { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-        }
+        anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
+        size: 14
+        name: "go-next-symbolic"
     }
 }

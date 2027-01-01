@@ -13,7 +13,7 @@ PanelWindow {
 
     screen: modelData
     WlrLayershell.namespace: "glass-corner"
-    WlrLayershell.layer: Session.shown ? WlrLayer.Overlay : WlrLayer.Top
+    WlrLayershell.layer: Session.shown || Session.panelShown ? WlrLayer.Overlay : WlrLayer.Top
     exclusionMode: ExclusionMode.Ignore
     anchors { top: true; left: !root.right; right: root.right }
     // Inside the gap around the windows.
@@ -26,7 +26,7 @@ PanelWindow {
         hoverEnabled: true
         onContainsMouseChanged: {
             if (root.right) Session.peek(root.modelData, containsMouse);
-            else if (containsMouse && !Session.shown) Session.open("overview");
+            else if (containsMouse && !Session.shown && !Session.panelShown) Session.open("overview");
         }
         onClicked: Session.close()
     }

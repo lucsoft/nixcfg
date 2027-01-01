@@ -85,6 +85,7 @@ if hl.plugin.hyprglass then
     hg.layer("glass-clock", { preset = "digits", mask_threshold = 0.03, mask_feather = 0 })
     hg.layer("glass-bar", { preset = "greeter" })
     hg.layer("glass-overlay", { preset = "sheet" })
+    hg.layer("glass-panel", { preset = "sheet" })
     hg.layer("glass-toasts", { preset = "sheet" })
     hg.layer("glass-volume", { preset = "greeter" })
     hg.layer("glass-backdrop", { preset = "backdrop", mask_mode = "alpha" })
@@ -92,8 +93,9 @@ end
 
 hl.layer_rule({ match = { namespace = "glass-backdrop" }, order = 1 })
 -- Last is on top: above the overlay, which would take the pointer.
-hl.layer_rule({ match = { namespace = "glass-bar" }, order = -1, no_anim = true })
-hl.layer_rule({ match = { namespace = "glass-corner" }, order = -2, no_anim = true })
+hl.layer_rule({ match = { namespace = "glass-panel" }, order = -1, no_anim = true })
+hl.layer_rule({ match = { namespace = "glass-bar" }, order = -2, no_anim = true })
+hl.layer_rule({ match = { namespace = "glass-corner" }, order = -3, no_anim = true })
 
 -- Games ----------------------------------------------------------------------
 

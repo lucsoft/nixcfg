@@ -12,7 +12,7 @@ Singleton {
     property var popups: []
     property var times: ({})
     readonly property var all: [...server.trackedNotifications.values].reverse()
-    readonly property bool open: Session.mode === "control"
+    readonly property bool open: Session.panel === "control"
     onOpenChanged: if (open) { unseen = false; popups = []; }
     onAllChanged: if (!all.length) unseen = false
 
@@ -39,7 +39,7 @@ Singleton {
         if (open) return;
         unseen = true;
         if ((!quiet || notification.urgency === NotificationUrgency.Critical) && !popups.includes(notification))
-            popups = [...popups, notification];
+            popups = [notification, ...popups];
         else if (quiet && notification.transient) notification.expire();
     }
     function hide(notification: var): void { popups = popups.filter(other => other !== notification); }
