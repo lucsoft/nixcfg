@@ -30,7 +30,7 @@ hl.config({
         disable_splash_rendering = true,
         force_default_wallpaper = 0,
         focus_on_activate = true,
-        vrr = 2,   -- fullscreen only
+        vrr = 0,
     },
     ecosystem = { no_update_news = true, no_donation_nag = true },
 })
